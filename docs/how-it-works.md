@@ -226,7 +226,10 @@ its frame rate ([results.md](results.md#sam-21)).
 Using a router is covered in [several-gpus.md](several-gpus.md). This is how it is built.
 
 A `Router` places cameras on workers, one per GPU, and a camera stays where it is
-put, because its objects' memory lives on that GPU. Each worker opens and decodes
+put, because its objects' memory lives on that GPU. A worker runs one engine, and
+for the cameras tracked by name a `Tracker` on that same engine, so in every round
+it makes two passes: one over the cameras that were pointed at, one over the
+cameras that were given names. Each worker opens and decodes
 its own cameras: moving decoded frames between processes cost more than tracking
 them. The router sends commands and receives masks stored as runs of equal pixels,
 a few KB each. A new camera goes to the worker with the most room, judged by how
@@ -441,6 +444,9 @@ them, because recall rises and precision falls by as much.
 | [`src/tamserve/router.py`](../src/tamserve/router.py), [`worker.py`](../src/tamserve/worker.py), [`wire.py`](../src/tamserve/wire.py) | cameras spread over several GPUs: placing them, the worker on each GPU, and how router and workers on other machines talk |
 | [`src/tamserve/tracker.py`](../src/tamserve/tracker.py), [`people.py`](../src/tamserve/people.py) | following what you name on the engine, and deciding what to keep from each look; the same for people |
 | [`src/tamserve/finder.py`](../src/tamserve/finder.py) | the look itself: the one file that calls SAM 3 |
+| [`src/tamserve/server.py`](../src/tamserve/server.py), [`page.html`](../src/tamserve/page.html) | `tamserve serve`: the web API, the stream of events, and the page |
+| [`src/tamserve/recorded.py`](../src/tamserve/recorded.py) | `tamserve track`: video files in, a file of tracks out for each |
+| [`src/tamserve/picture.py`](../src/tamserve/picture.py) | drawing what is tracked onto a frame, for the page and for videos |
 | [`src/tamserve/models.py`](../src/tamserve/models.py) | fetching, checking and loading EdgeTAM and SAM 2.1 |
 | [`src/tamserve/reference.py`](../src/tamserve/reference.py), [`compare.py`](../src/tamserve/compare.py) | the stock predictor as a reference, and mask comparison |
 | [`tests/`](../tests/) | bit-for-bit checks against stock; objects joining, leaving and restarting |

@@ -6,7 +6,8 @@
 
 SAM 2 and its smaller sibling EdgeTAM can track anything you point at, but their code was written for one recorded video at a time.<br>
 tamserve is the serving engine they are missing: one copy of the model tracks every object on every camera, for as long as the cameras run.<br>
-Point at what to track, or name it ("dog", "the red mug") and tamserve finds it.
+Point at what to track, or name it ("dog", "the red mug") and tamserve finds it.<br>
+Use it from Python, or run it as a server with a web page and a web API.
 
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![PyTorch 2.6+](https://img.shields.io/badge/PyTorch-2.6%2B-EE4C2C?logo=pytorch&logoColor=white)
@@ -17,7 +18,7 @@ Point at what to track, or name it ("dog", "the red mug") and tamserve finds it.
 ![Licence](https://img.shields.io/badge/licence-Apache--2.0-blue)
 [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/aryamandarda/tamserve/blob/main/notebooks/quickstart.ipynb)
 
-[Why tamserve](#why-tamserve) · [New to video tracking?](#new-to-video-tracking) · [Using it](#using-it) · [Tracking by name](#following-what-you-name) · [How it works](#how-it-works) · [Results](#results) · [Limits](#limits)
+[Why tamserve](#why-tamserve) · [New to video tracking?](#new-to-video-tracking) · [Using it](#using-it) · [The server](#the-server) · [Tracking by name](#following-what-you-name) · [How it works](#how-it-works) · [Results](#results) · [Limits](#limits)
 
 <a href="https://github.com/aryamandarda/tamserve/blob/main/docs/media/tamserve-demo.mp4"><img src="https://raw.githubusercontent.com/aryamandarda/tamserve/main/docs/media/camera-wall.gif" width="880" alt="Six live cameras and nine objects tracked by tamserve on one GPU, every camera at 30 frames per second"></a>
 
@@ -42,6 +43,7 @@ tamserve does what LLM servers such as vLLM do for chat: every camera shares one
 | Starting to track something new mid-stream | not possible | on any frame |
 | Finding what to track | you point at each object | you point, or you name it and a `Tracker` finds and follows every match by itself |
 | Several GPUs | you split the cameras between them by hand | a `Router` places the cameras and gathers every result |
+| Using it without writing a program | not possible | `tamserve serve`: a web page and a web API for live cameras. `tamserve track`: video files in, tracks out |
 | Accuracy on DAVIS 2017 | 0.8686 | 0.8685 |
 
 These are for EdgeTAM on one RTX 4090, against EdgeTAM's own code at its fastest: compiled, one copy per camera, all sharing the GPU. Speeds are totals across the cameras, with one object each. With the larger SAM 2.1 models, tamserve runs at the same speed as Meta's current SAM 2 code and uses about a third of the GPU memory. [Results](https://github.com/aryamandarda/tamserve/blob/main/docs/results.md) has the full tables.
@@ -79,7 +81,48 @@ You need Python 3.10 or newer and an NVIDIA GPU. An Apple-silicon Mac works too,
 
 The first time you load a model, tamserve downloads it into `~/.cache/tamserve`, so that run needs an internet connection. EdgeTAM is 54 MB. The download is pinned to one version and verified before any of it is loaded.
 
+### The server
+
+The quickest way to see it work, with no program to write. It needs SAM 3, the model that finds things by name ([what that asks of you](#following-what-you-name) is below), and OpenCV to read the cameras:
+
+```bash
+pip install "tamserve[sam3]" opencv-python-headless
+tamserve serve --compile
+```
+
+The first compiled start takes about 20 minutes. Without `--compile` it is ready in seconds and runs at about three quarters of the speed, which is the way to try it.
+
+Open `http://127.0.0.1:8000`, type in a camera's address and what to find on it, and watch. Every match is outlined, labelled and followed, on every camera you add, and you can change what a camera looks for while it runs. One RTX 4090 tracks about 25 to 30 frames a second in all this way: 18 on one camera, or 4 on each of six.
+
+<div align="center">
+<img src="https://raw.githubusercontent.com/aryamandarda/tamserve/main/docs/media/server-page.png" width="880" alt="The page tamserve serve shows: six live cameras in a grid, each with the people, animals and things that were named on it outlined in colour and labelled, and under each its speed, what is in view, and a box to change what it looks for">
+</div>
+
+Everything the page does is a web API underneath, and what the cameras see comes out as a stream any program can read, in any language:
+
+```bash
+curl -X PUT http://127.0.0.1:8000/api/cameras/dock -H 'Content-Type: application/json' \
+     -d '{"source": "rtsp://10.0.0.20/stream1", "track": ["person", "forklift"]}'
+curl -N http://127.0.0.1:8000/api/events
+# event: frame
+# data: {"camera": "dock", "frame": 1840, "objects": [{"id": 3, "name": "forklift", "box": [412, 118, 561, 483], "area": 31250}]}
+```
+
+[The server](https://github.com/aryamandarda/tamserve/blob/main/docs/server.md) has the rest: each object's exact mask, a live view to put in a dashboard, a token for answering more than your own machine, and GPUs on other machines.
+
+### Recorded video
+
+For video files there is `tamserve track`. It reads every file to its end, several at a time in the engine's one batch, and writes each one's tracks to a file:
+
+```bash
+tamserve track warehouse/*.mp4 --names person forklift --video
+```
+
+`tracks/<name>.json` holds every object on every frame: its box, its exact mask and a number that stays with it, laid out as COCO does, which `pycocotools` and labelling tools read. `--video` also writes `<name>.tracked.mp4`, the video with everything drawn in. With one thing to find, one RTX 4090 gets through 35 frames a second in all, so an hour of video takes about 51 minutes ([the measurements](https://github.com/aryamandarda/tamserve/blob/main/docs/results.md#recorded-video)).
+
 ### A live loop
+
+The rest of this section is tamserve as a library, inside your own program.
 
 tamserve does not open cameras, and it does not run a loop of its own. Your program reads frames however it likes and calls `engine.step()` once per round, with the newest frame from each camera exactly as the decoder gives it. This example uses OpenCV to read two network cameras:
 
@@ -217,6 +260,8 @@ SAM 3 can also follow things through a video by itself. Here are the two side by
 
 HOTA is the usual score for tracking, from 0 to 100. It combines how well things are found with how well each one keeps the same number. So `Tracker` gives up a few points of accuracy and costs two fifths as much, or a quarter with EdgeTAM. It also does three things SAM 3's tracker cannot: it runs many cameras at once, it asks one camera for several things at little extra cost, and its memory does not grow with the video. [Results](https://github.com/aryamandarda/tamserve/blob/main/docs/results.md#anything-you-name) has the full tables.
 
+Meta has since released SAM 3.1, which follows a video's objects together in shared passes. On every fourth of the same pairs, on one A100, it scored 43.1 at 102 ms a frame, where SAM 3 scored 53.9 at 119 ms and `Tracker` 49.7 at 40 ms. It takes a seventh less time than SAM 3 and 1.7 times the memory, and on videos like these, where a phrase names one or a few things, it finds much less. In a crowd it holds up better: 74.5 against SAM 3's 77.8, in three fifths of the time. [Results](https://github.com/aryamandarda/tamserve/blob/main/docs/results.md#sam-31) has both.
+
 | if you want | do this |
 |---|---|
 | a lower cost, for a little accuracy | follow with EdgeTAM, the engine's default model: `Engine(build_video_predictor("cuda"), compile=True)` |
@@ -320,6 +365,8 @@ if __name__ == "__main__":  # each worker is a new Python process, and it import
 
 The router reads the cameras itself, so you give it each camera's address instead of handing it frames. Opening streams by address needs OpenCV (`pip install opencv-python-headless`). `start()`, `stop()` and `remove_camera()` work as on an engine.
 
+A router finds things by name too. Make it with `Router(compile=True, names=True)` and give a camera its names: `router.add_camera("dock-1", "rtsp://10.1.0.21/stream", track=["person", "forklift"])`.
+
 On two RTX 4090s, with one object per camera, a router tracked 476 frames a second from 32 cameras of 720p video, against 241 on one GPU. A router keeps going when a camera drops or a worker stops, and its workers can be on other machines: [Several GPUs](https://github.com/aryamandarda/tamserve/blob/main/docs/several-gpus.md) covers both.
 
 ## How it works
@@ -360,7 +407,8 @@ What tamserve does not do:
 - **Find things by itself, without SAM 3.** The engine follows what it is pointed at, and when an object leaves the view its mask comes back empty. Finding things by name is the job of `Tracker` and `PeopleTracker`, and both need SAM 3 installed.
 - **Match SAM 3's accuracy on everything.** On people at home `PeopleTracker` scores above SAM 3's own tracker, and in a crowd only when it looks at every frame. On other things `Tracker` reaches 95% of its score.
 - **Make a look cheaper by adding cameras.** The following is batched across cameras and the looks are not. So with `Tracker` an RTX 4090 tracks about 30 frames a second in total with EdgeTAM and 16 with SAM 2.1 large, however many cameras share them: six cameras at 5 frames a second each with EdgeTAM, or three with SAM 2.1 large. `look_every` and `still` are the ways to stretch that.
-- **Know a thing across cameras, or after a long absence.** Both trackers number things on each camera separately, and something gone for longer than `hold` frames comes back under a new number. They run on one engine, so one GPU: they do not work through a `Router` yet.
+- **Know a thing across cameras, or after a long absence.** Both trackers number things on each camera separately, and something gone for longer than `hold` frames comes back under a new number. `PeopleTracker` runs on one engine, so one GPU; a `Router` and the server track by name as `Tracker` does.
+- **Tell two names for one thing apart.** Each name finds its own things. Ask a camera for both "chicken" and "rooster", and a bird that fits both is followed twice, once under each.
 - **Follow everyone in a packed crowd.** With 90 people in every frame, `PeopleTracker` follows 72% of those in plain view. `PeopleTracker(engine, start=0.5)` raises that to 84%, and swaps numbers nearly twice as often.
 
 What to expect in practice:
@@ -375,7 +423,8 @@ What to expect in practice:
 |---|---|
 | [How it works](https://github.com/aryamandarda/tamserve/blob/main/docs/how-it-works.md) | the model, continuous batching, each speed change and why it is exact, where the code is |
 | [Results](https://github.com/aryamandarda/tamserve/blob/main/docs/results.md) | every measurement with its command, start-up times, the per-stage profile, what was tried and dropped |
-| [Several GPUs](https://github.com/aryamandarda/tamserve/blob/main/docs/several-gpus.md) | what a router sends back, what happens when a camera or a worker fails, workers on other machines |
+| [The server](https://github.com/aryamandarda/tamserve/blob/main/docs/server.md) | `tamserve serve`: adding cameras, the stream of events, the live view, tokens, every address it answers |
+| [Several GPUs](https://github.com/aryamandarda/tamserve/blob/main/docs/several-gpus.md) | what a router sends back, tracking by name and pictures through one, what happens when a camera or a worker fails, workers on other machines |
 | [The demo video](https://github.com/aryamandarda/tamserve/blob/main/docs/demo.md) | what each scene shows, how it was recorded, footage sources |
 
 ## Credits and licence

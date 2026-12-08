@@ -10,6 +10,38 @@ Masks arrive in a compact form, a few KB each instead of a full grid of pixels. 
 
 On two RTX 4090s, with one object per camera, a router tracked 476 frames a second from 32 cameras of 720p video, against 241 on one GPU. Below what the GPUs can do, every camera is tracked at its full 30 frames a second and masks reach the router 20 ms after the frame was decoded.
 
+## Tracking by name
+
+A router can find things by name as a [`Tracker`](../README.md#following-what-you-name) does. Make it with `names=True`, and every worker also loads SAM 3. Then give a camera its names when you add it, or at any time after:
+
+```python
+router = Router(compile=True, names=True)
+router.add_camera("dock-1", "rtsp://10.1.0.21/stream", track=["person", "forklift"])
+router.track("dock-2", "pallet")            # a camera that is already there
+router.track("dock-1", ["person"])          # change what it looks for; an empty list stops it
+
+for update in router.results():
+    for obj, mask in update.masks.items():
+        print(update.camera, update.frame, update.names[obj], obj, mask.box)
+```
+
+`update.names` says what each object was found for, and objects are numbered from 1 on each camera. A camera tracked by name sends an update for every frame, so one with no masks means nothing named is in view. `Router(names={"still": True, "hold": 900})` passes `Tracker`'s options on, and `look_every` is set for each camera in `add_camera()` and `track()`. A camera is tracked by name or from prompts, not both.
+
+When a worker is lost, a camera's names move with it. Its things are found again by the new worker's first look, under numbers that were not used before.
+
+## Pictures
+
+Video stays on the worker that decodes it, so to look at a camera you ask for pictures of it: its frames with every tracked object tinted, outlined and labelled, as small JPEGs.
+
+```python
+router.pictures("dock-1", every=0.2, width=640)   # at most five a second, at most 640 pixels wide
+for update in router.results():
+    if update.picture:                            # an update of its own, with no masks
+        show(update.camera, update.picture)       # JPEG bytes
+```
+
+They are drawn on a thread beside the one that tracks, and a live camera never waits for them. `router.pictures("dock-1", None)` stops them. This is what the [server](server.md)'s page shows.
+
 ## When something goes wrong
 
 Cameras drop, machines restart, and a router keeps going through both. It also tells you, so a camera is never silently missing:
@@ -38,6 +70,8 @@ python -c "import secrets; print(secrets.token_hex(32))" > token   # once; copy 
 tamserve worker --gpu 0 --listen 0.0.0.0:7300 --token-file token --compile
 tamserve worker --gpu 1 --listen 0.0.0.0:7301 --token-file token --compile
 ```
+
+Add `--names` for workers that should track by name; they then load SAM 3 as well.
 
 Your program then lists the workers' addresses, and nothing else in it changes. Addresses and this machine's own GPUs can be mixed:
 

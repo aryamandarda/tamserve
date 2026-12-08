@@ -1,7 +1,7 @@
 [project]
 name = "tamserve"
 version = "0.4.0"
-description = "Live, multi-camera tracking with SAM 2 and EdgeTAM, on one GPU or many: point at things or name them, and one model per GPU follows them on every camera."
+description = "Live, multi-camera tracking with SAM 2 and EdgeTAM, on one GPU or many: point at things or name them, and one model per GPU follows them on every camera. A library, a server with a web API, and a command for video files."
 license = "Apache-2.0"
 readme = "README.md"
 requires-python = ">=3.10"

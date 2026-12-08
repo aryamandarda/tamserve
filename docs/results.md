@@ -696,6 +696,60 @@ find shows until it is removed. Scored as if it too answered 15 frames late
 than a look every 3rd for 1.3 times the cost, and a look on every frame 0.5 higher
 for twice the cost. More looks find more, and nearly as much of the extra is wrong.
 
+### SAM 3.1
+
+In March 2026 Meta released SAM 3.1. Its tracker follows the objects of a video in
+shared passes, up to 16 to a bucket, where SAM 3's follows each by itself, and
+Meta's notes report it about 7 times faster with 128 objects on an H100, with
+mixed accuracy on text-prompted video.
+
+Here are the two on every 4th pair of the benchmark above (56 pairs, 36 of which
+name nothing in view), beside `Tracker`, on a fourth machine: an A100 (40 GB) with
+an Intel Xeon Gold 6138. Meta's two run as their builders give them: not
+compiled, frames and tracking state on the GPU, and SAM 3.1 without FlashAttention
+3, which needs an H100. `Tracker` ran all 224 pairs at once, as above, which is
+where its time and memory come from, and is scored here on the same 56. On all
+224 it scored 56.3, and 54.6 with EdgeTAM, as in the table above.
+
+| system | HOTA | found (DetRe) | right (DetPr) | AssA | ID switches | ms per frame | GPU memory, peak |
+|---|---|---|---|---|---|---|---|
+| SAM 3's own tracker | **53.9** | 52.0 | 61.8 | 72.1 | 35 | 119.4 | 13.2 GB |
+| SAM 3.1's own tracker | 43.1 | 36.1 | 72.6 | 58.0 | 38 | 102.4 | 23.0 GB |
+| SAM 3.1 under SAM 3's rules | 43.6 | 39.6 | 69.5 | 56.0 | 99 | 102.7 | 23.0 GB |
+| `Tracker` | 49.7 | 45.5 | 62.7 | 68.1 | 32 | **40.2** | 12.7 GB for the 224 |
+| `Tracker`, EdgeTAM follows | 46.7 | 43.7 | 59.6 | 63.6 | 39 | 27.1 | 9.3 GB for the 224 |
+
+On these videos SAM 3.1 takes a seventh less time than SAM 3 and 1.7 times the
+memory, and scores 10.8 points lower: it finds 36% of what is there where SAM 3
+finds 52%. Its builder sets three rules stricter than SAM 3's (an object shows
+only after three detections in a row, detections at the picture's edge are
+dropped, and an object no look matches is hidden at any age). Giving it SAM 3's
+three, the third row, changes little, so they are not the reason.
+
+A phrase here names one or a few things, and that seems to be where SAM 3.1 is
+weak. An [open report](https://github.com/facebookresearch/sam3/issues/661) on
+Meta's repository measures the same: one object followed alone is tracked much
+worse than the same object followed among others. With many objects it does
+better. On the first 100 frames of MOTS20's four street scenes, measured a week
+earlier on another A100, SAM 3.1 scored 74.5 where SAM 3 scored 77.8, in three
+fifths of the time (298 ms a frame against 491), and `PeopleTracker` 72.0 in 73
+ms, or 78.5 in 432 ms looking at every frame.
+
+Two more things showed. SAM 3.1's code stopped part way through one of the 56
+videos with "No points are provided; please add points first", which is
+[reported too](https://github.com/facebookresearch/sam3/issues/572); that video is
+scored on the 32 frames it answered, and without it the scores are 43.7 and 54.3.
+And on a 24 GB RTX 4090 it ran out of memory part way through six of the 56
+with frames on the GPU, and through the first of those again with frames kept in
+CPU memory. How fast it is depends on the processor more than SAM 3 does: on an earlier A100 machine it took 242 ms a frame where SAM 3
+took 128.
+
+```bash
+pip install "sam3 @ git+https://github.com/facebookresearch/sam3@f1647e8"   # the commit these were measured at
+uv run python bench/named.py --system sam3 --on-gpu --every-nth 4
+uv run python bench/named.py --system sam3.1 --sam31 sam3.1_multiplex.pt --on-gpu --every-nth 4    # add --sam3-rules
+```
+
 ### Several prompts on a camera
 
 Most of a look's cost is encoding the picture, which every prompt of a camera
@@ -797,6 +851,73 @@ one.
 ```bash
 uv run python bench/people_load.py --data data/saco --compile --model sam2.1-large --cameras 16 --prompts 1 --minutes 20
 ```
+
+## The server
+
+`tamserve serve --compile` on another machine than the rest of this page: one RTX
+4090 with an AMD EPYC 9684X (32 cores), PyTorch 2.15, CUDA 13.2. EdgeTAM follows.
+Its cameras are RTSP streams, each a 720p clip looping at 30 frames a second from
+an RTSP server on the same machine, and each asked for one or two things: "person"
+and "laptop" in an office, "chicken" in a yard, "cat" in a garden, and so on, with
+one to nine of them in view. Frames tracked are counted from `/api/events`. The
+delay is from a frame being decoded to its masks reaching the server, as
+`/api/cameras` reports it.
+
+| cameras | frames tracked a second, in all | on each camera | answers behind the camera |
+|---|---|---|---|
+| 1 | 18.4 | 18.4 | 24 ms |
+| 2 | 23.0 | 11.5 | 117 ms |
+| 4 | 25.6 | 6.4 | 158 ms |
+| 6 | 26.4 | 4.4 | 243 ms |
+| 8 | 28.0 | 3.5 | 318 ms |
+| 12 | 30.0 | 2.5 | 410 ms |
+
+This is `Tracker`'s speed, as [Cameras per GPU](#cameras-per-gpu-1) has it: a look
+is not shared between cameras, so the cameras divide about 25 to 30 frames a
+second between them. The first camera, asked for two things, runs at the 18 frames
+a second that `Tracker` reaches on a live clip with two prompts, and with one
+thing to find it ran at 22. GPU memory went from 4.9 GB before any camera to 6.2
+GB with twelve.
+
+Watching costs nothing that shows here. With all twelve cameras on the page at
+once the total stayed at 30.0 frames a second, and each camera's picture was drawn
+2.5 times a second: once for every frame tracked.
+
+Without `--compile` the server was ready in 16 seconds and tracked 14.8 frames a
+second on one camera, 19.2 across six and 21.6 across twelve. Compiled, its first
+start took 20.5 minutes and later ones 80 seconds.
+
+**When things go wrong**, compiled:
+
+| what was done | what happened |
+|---|---|
+| a camera's names were changed with one `PUT` | things were found under the new name 0.3 s later |
+| one of six cameras had its stream stopped for 20 s | it said `disconnected` 0.4 s after the stream stopped, the other five carried on, and it was tracking again 12 s after the stream came back, which is how long its worker waits between tries by then |
+| the worker process was killed, with twelve cameras | every camera said `waiting` at once; the worker was started again and they were tracking 78 s later (17 s without `--compile`) |
+| the server was stopped and started again | it stopped in 3 s and left no process behind; it was ready in 80 s with its twelve cameras back from the `--cameras` file, and the first frame followed 0.2 s later |
+| it was left running for 20 minutes with six cameras | 25.2 to 26.4 frames a second throughout; GPU memory stayed between 5,936 and 5,942 MB, and the memory of the server and its worker within 2 MB of where it started |
+
+No frame came out of order at any point. All of it but the changed names and the stopped stream comes
+from one script, which starts the server itself:
+
+```bash
+uv run python bench/server.py --steps 1,2,4,6,8,12 --camera office=rtsp://127.0.0.1:8554/office=person,laptop \
+    --camera yard=rtsp://127.0.0.1:8554/yard=chicken ... -- --compile
+uv run python bench/server.py --steps 6 --soak 20 --camera ... -- --compile
+```
+
+### Recorded video
+
+`tamserve track --compile` on the same machine, twelve 720p clips of 8 to 10
+seconds each, eight tracked at a time:
+
+| asked for | frames tracked a second, in all | an hour of 30 frames-a-second video takes |
+|---|---|---|
+| "person" | 35.1 | 51 minutes |
+| "person", "cat", "chicken", "laptop", with `--video` | 23.2 | 78 minutes |
+
+Each file of tracks loads in `pycocotools`, and the area of every mask in it is
+the area its annotation gives.
 
 ## On a Mac
 

@@ -59,6 +59,14 @@ frame rate and delay on screen is read from the recordings.
 - **The picture.** Each mask is drawn on the frame it was computed from. The frame rate counts the rounds finished in
   the previous second.
 
+## The server's page
+
+[`media/server-page.png`](media/server-page.png): the page `tamserve serve --compile` shows, with six cameras on
+one RTX 4090. Each camera is one of the clips below, looping at 30 frames a second as an RTSP stream, and was added
+by typing its name, its address and what to find into the page. The picture is the browser's own, taken on the
+machine the server ran on: the outlines and labels are in the pictures the worker sends, and the speeds and counts
+under each camera are what the page read from the server at that moment. Nothing was drawn afterwards.
+
 ## Footage
 
 Seven clips from [Pexels](https://www.pexels.com), used under the

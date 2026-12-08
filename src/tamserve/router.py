@@ -274,7 +274,7 @@ class Router:
             raise
 
     def add_camera(self, camera, source, *, skip: bool = True, retry_for: float | None = None,
-                   track=None, look_every: int = 3) -> int:
+                   track=None, look_every: int = 3, pictures: tuple | None = None) -> int:
         """Start reading a camera, on the worker with the most room; returns its index.
 
         source: an address OpenCV can open (rtsp://..., a file), which needs
@@ -292,14 +292,18 @@ class Router:
             ever if left out. The camera keeps its objects meanwhile.
         track, look_every: what to find on it by name and follow, from its first
             frame on, as track() takes them.
+        pictures: (every, width) as pictures() takes them, from its first frame on.
         """
         names = self._names_given(track or [], look_every)
+        if pictures is not None:
+            pictures = self._pictures_given(*pictures)
         with self._lock:
             if camera in self._cams:
                 raise KeyError(f"camera {camera!r} is already added")
             i = self._place(source)
-            self._workers[i].send("add_camera", camera, source, skip, retry_for, names, look_every, 1)
-            self._cams[camera] = _Cam(source, skip, retry_for, names=names, look_every=look_every, worker=i)
+            self._workers[i].send("add_camera", camera, source, skip, retry_for, names, look_every, 1, pictures)
+            self._cams[camera] = _Cam(source, skip, retry_for, names=names, look_every=look_every,
+                                      pictures=pictures, worker=i)
             self.home[camera] = i
             self._workers[i].cameras.add(camera)
             return i
@@ -363,11 +367,10 @@ class Router:
         A live camera's pictures never hold its tracking up: one is passed over if the
         last is still being drawn. A camera read with skip=False gets every one.
         """
-        if every is not None and (every < 0 or (width is not None and width < 16)):
-            raise ValueError("pictures come every 0 or more seconds and are at least 16 pixels wide")
+        asked = None if every is None else self._pictures_given(every, width)
         with self._lock:
             cam = self._cams[self._known(camera)]
-            cam.pictures = None if every is None else (every, width)
+            cam.pictures = asked
             if cam.worker is not None:
                 self._workers[cam.worker].send("pictures", camera, every, width)
 
@@ -448,6 +451,11 @@ class Router:
 
     def __exit__(self, *exc):
         self.close()
+
+    def _pictures_given(self, every, width=640):
+        if every < 0 or (width is not None and width < 16):
+            raise ValueError("pictures come every 0 or more seconds and are at least 16 pixels wide")
+        return (every, width)
 
     def _names_given(self, names, look_every):
         names = [names] if isinstance(names, str) else list(dict.fromkeys(names))
@@ -585,11 +593,10 @@ class Router:
         w = self._workers[i]
         try:
             # What it is tracked by name for is found again by the new worker's first look, under new numbers.
-            w.send("add_camera", camera, cam.source, cam.skip, cam.retry_for, cam.names, cam.look_every, cam.next_id)
+            w.send("add_camera", camera, cam.source, cam.skip, cam.retry_for, cam.names, cam.look_every, cam.next_id,
+                   cam.pictures)
             for obj, prompt in cam.objects.items():
                 w.send("start", camera, obj, prompt.array() if isinstance(prompt, Mask) else prompt, None)
-            if cam.pictures:
-                w.send("pictures", camera, *cam.pictures)
         except Exception as e:  # that one is going too: it will be noticed, and this camera wait
             self._event(camera, "waiting", f"{why}; {w.device} could not take it either ({e})")
             return

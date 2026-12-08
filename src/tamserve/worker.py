@@ -342,13 +342,15 @@ class _Worker:
                 log.error("%d steps in a row failed; this worker's GPU looks broken, stopping", self.failures)
                 return
 
-    def add_camera(self, camera, source, skip, retry_for=None, names=(), look_every=3, next_id=1):
+    def add_camera(self, camera, source, skip, retry_for=None, names=(), look_every=3, next_id=1, pictures=None):
         if camera in self.cameras:
             self.remove_camera(camera)
         self.cameras[camera] = _Camera(camera, source, self.keep, skip, retry_for, self.fresh,
                                        self.engine.start_encoding)
         self.waiting[camera] = {}
-        if names:  # in the same command, so its first frame is already looked at
+        if pictures:  # these two in the same command, so they hold from its first frame
+            self.pictures(camera, *pictures)
+        if names:
             self.track(camera, names, look_every, next_id)
 
     def remove_camera(self, camera):
@@ -394,14 +396,16 @@ class _Worker:
         every, width, _ = asked
         asked[2] = time.monotonic()
         by = -(-frame.shape[1] // width) if width else 1  # every `by`-th pixel makes it narrow enough
-        job = (camera, when, frame, by, {obj: m[::by, ::by].cpu().numpy() for obj, m in masks.items()}, names)
-        self._hand_over(job, wait=not self.cameras[camera].skip)  # a live camera does not wait for its pictures
+        job = (when, frame, by, {obj: m[::by, ::by].cpu().numpy() for obj, m in masks.items()}, names)
+        # Only a camera asked for a picture of every frame it tracks waits for them.
+        self._hand_over(camera, job, wait=every == 0 and not self.cameras[camera].skip)
 
-    def _hand_over(self, job, wait):
-        """To the thread that draws. If it is busy: wait for it, or pass this one over."""
+    def _hand_over(self, camera, job, wait):
+        """To the thread that draws, with the camera as it is now: what is left of a camera
+        that has since been removed is not sent. If the thread is busy: wait, or pass this one over."""
         while not self.over.is_set():
             try:
-                return self.drawing.put(job, timeout=0.5 if wait else 0)
+                return self.drawing.put((camera, self.cameras[camera], job), timeout=0.5 if wait else 0)
             except queue.Full:
                 if not wait:
                     return
@@ -410,21 +414,23 @@ class _Worker:
         """The thread that draws: pictures cost the loop that tracks only the handing over."""
         while not self.over.is_set():
             try:
-                job = self.drawing.get(timeout=0.5)
+                camera, cam, job = self.drawing.get(timeout=0.5)
             except queue.Empty:
                 continue
+            if self.cameras.get(camera) is not cam:
+                continue  # removed since, and perhaps added again under the same name
             try:
                 if isinstance(job, Update):  # a camera's end, in its place after its last picture
                     self._emit(("updates", [job]))
                     continue
-                camera, (n, t), frame, by, masks, names = job
+                (n, t), frame, by, masks, names = job
                 small = np.asarray(Image.fromarray(frame).reduce(by)) if by > 1 else frame
                 drawn = picture.jpeg(picture.draw(small, masks, names))
                 self._emit(("updates", [Update(camera, n, t, {}, picture=drawn)]))
             except (OSError, EOFError):
                 return self.over.set()  # the router has gone
             except Exception as e:
-                log.warning("no picture of camera %s: %s: %s", job[0], type(e).__name__, e)
+                log.warning("no picture of camera %s: %s: %s", camera, type(e).__name__, e)
 
     def _named(self, camera):
         return self.tracker is not None and camera in self.tracker.prompts
@@ -458,7 +464,7 @@ class _Worker:
 
     def _round(self):
         """One step over every camera with a frame the loop has not taken. False if none had one."""
-        frames, seeds, when, updates = {}, {}, {}, []
+        frames, seeds, when, updates, ended = {}, {}, {}, [], []
         for name, cam in self.cameras.items():
             for status, why in cam.news():
                 updates.append(Update(name, None, None, {}, error=why, status=status))
@@ -466,11 +472,8 @@ class _Worker:
             if item is None:
                 if not cam.reported and cam.done():
                     cam.reported = True
-                    ended = Update(name, None, None, {}, error=cam.error, ended=True, status="ended")
-                    if name in self.asked:  # after the pictures of it still being drawn
-                        self._hand_over(ended, wait=True)
-                    else:
-                        updates.append(ended)
+                    over = Update(name, None, None, {}, error=cam.error, ended=True, status="ended")
+                    (ended if name in self.asked else updates).append(over)
                 continue
             n, t, frames[name] = item
             when[name] = (n, t)
@@ -495,19 +498,22 @@ class _Worker:
             named = {c: f for c, f in frames.items() if self._named(c)}
             prompted = {c: f for c, f in frames.items() if c not in named}
             # Two passes over one engine: the tracker decides which of its cameras look and which only follow.
+            failed = False
             for some, step in ((prompted, lambda: self._prompted(prompted, seeds, when)),
                                (named, lambda: self._by_name(named, when))):
                 if not some:
                     continue
                 try:
                     updates += step()
-                    self.failures = 0
                 except Exception as e:
-                    self.failures += 1
+                    failed = True
                     log.error("a step failed: %s: %s", type(e).__name__, e)
                     updates += [Update(c, *when[c], {}, error=f"{type(e).__name__}: {e}") for c in some]
+            self.failures = self.failures + 1 if failed else 0
             self.spent += time.perf_counter() - t0
         self._send(updates)
+        for over in ended:  # after this round's other news, and behind the pictures of it still being drawn
+            self._hand_over(over.camera, over, wait=True)
         return bool(frames)
 
     def _prompted(self, frames, seeds, when):

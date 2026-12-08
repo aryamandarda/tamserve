@@ -126,6 +126,8 @@ def test_cameras_are_added_changed_and_removed(serving):
     status, dock = call("PUT", "/api/cameras/dock", DOCK)
     assert status == 200 and dock["track"] == ["person", "forklift"] and dock["state"] == "starting"
     assert dock["source"] == "rtsp://***@10.0.0.20/stream1"  # never the name and password it was given with
+    assert server._masked("http://10.0.0.9/video.cgi?user=ann&pwd=secret") == "http://10.0.0.9/video.cgi?***"
+    assert server._masked("rtsp://host[/x") == "***" and server._masked("/videos/dock.mp4") == "/videos/dock.mp4"
     assert router.told == [("add_camera", "dock", DOCK["source"],
                             {"skip": True, "track": ["person", "forklift"], "look_every": 3})]
     assert call("PUT", "/api/cameras/dock", {"track": "pallet", "look_every": 5})[1]["track"] == ["pallet"]
@@ -136,6 +138,11 @@ def test_cameras_are_added_changed_and_removed(serving):
     status, everything = call("GET", "/api/cameras")
     assert list(everything["cameras"]) == ["dock"] and everything["workers"][0]["busy"] == 0.5
     assert call("GET", "/api/cameras/dock")[1] == everything["cameras"]["dock"]
+    router.add_camera = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no running worker can take this camera"))
+    assert call("PUT", "/api/cameras/dock", {"source": "rtsp://10.0.0.30/1"})[0] == 500
+    assert call("GET", "/api/cameras")[1]["cameras"] == {}  # its old source is gone and the new one never started
+    del router.add_camera
+    call("PUT", "/api/cameras/dock", DOCK)
     assert call("DELETE", "/api/cameras/dock") == (200, {})
     assert call("GET", "/api/cameras")[1]["cameras"] == {} and call("DELETE", "/api/cameras/dock")[0] == 404
     assert b"<title>tamserve</title>" in call("GET", "/")[1]
@@ -194,12 +201,29 @@ def test_events_say_what_each_camera_sees(serving):
 def test_a_listener_that_does_not_read_loses_the_oldest_events_only(serving):
     router = Told()
     call = serving(router)
+    call("PUT", "/api/cameras/dock", DOCK)
     with call.app.listening(masks=False) as events:
         for k in range(server._BEHIND + 10):
             router.updates.put(Update("dock", k, 0.0, {}, names={}))
         router.updates.put(Update("dock", None, None, {}, status="ended"))
         _until(lambda: events.queue and events.queue[-1][0] == "status", "the last event")
         assert events.qsize() == server._BEHIND and events.queue[0][1]["frame"] == 11
+
+
+def _part(live):
+    """The next picture of an open stream of them: (the camera it is of, the JPEG)."""
+    assert live.fp.readline() == b"--frame\r\n" and live.fp.readline() == b"Content-Type: image/jpeg\r\n"
+    camera, size = live.fp.readline().split(b":")[1].strip().decode(), int(live.fp.readline().split(b":")[1])
+    assert live.fp.readline() == b"\r\n"
+    drawn = live.fp.read(size)
+    assert live.fp.readline() == b"\r\n"
+    return camera, drawn
+
+
+def _jpeg(shade):
+    drawn = io.BytesIO()
+    Image.new("RGB", (32, 18), (shade, 0, 0)).save(drawn, "JPEG")
+    return drawn.getvalue()
 
 
 def test_a_camera_is_drawn_only_while_someone_watches(serving):
@@ -211,21 +235,42 @@ def test_a_camera_is_drawn_only_while_someone_watches(serving):
     assert live.getheader("Content-Type").startswith("multipart/x-mixed-replace")
     _until(lambda: router.told[-1] == ("pictures", "dock", server._EVERY), "asking the worker for pictures")
     for k in range(2):
-        drawn = io.BytesIO()
-        Image.new("RGB", (32, 18), (k * 100, 0, 0)).save(drawn, "JPEG")
-        router.updates.put(Update("dock", k, 1.0, {}, picture=drawn.getvalue()))
-        assert live.fp.readline() == b"--frame\r\n" and live.fp.readline() == b"Content-Type: image/jpeg\r\n"
-        size = int(live.fp.readline().split(b":")[1])
-        assert live.fp.readline() == b"\r\n" and live.fp.read(size) == drawn.getvalue()
-        assert live.fp.readline() == b"\r\n"
-    status, one = call("GET", "/api/cameras/dock/picture.jpg")
-    assert status == 200 and one == drawn.getvalue()  # the newest one, to a second viewer
+        router.updates.put(Update("dock", k, 1.0, {}, picture=_jpeg(100 * k)))
+        assert _part(live) == ("dock", _jpeg(100 * k))
+    assert call("GET", "/api/cameras/dock/picture.jpg") == (200, _jpeg(100))  # the newest one, to a second viewer
     live.close()
-    router.updates.put(Update("dock", 2, 1.0, {}, picture=drawn.getvalue()))  # sending it finds the viewer gone
+    router.updates.put(Update("dock", 2, 1.0, {}, picture=_jpeg(200)))  # sending it finds the viewer gone
     _until(lambda: router.told[-1] == ("pictures", "dock", None), "telling the worker to stop drawing")
+    # An hour later: what was drawn for the last viewer is not shown to the next one as the camera now.
+    later = call("GET", "/api/cameras/dock/live.mjpg", stream=True)
+    _until(lambda: router.told[-1] == ("pictures", "dock", server._EVERY), "asking for pictures again")
+    router.updates.put(Update("dock", 9, 2.0, {}, picture=_jpeg(50)))
+    assert _part(later) == ("dock", _jpeg(50))
+    later.close()
 
 
-def test_only_those_who_know_the_token_are_served(serving):
+def test_one_answer_carries_every_cameras_pictures(serving):
+    # What the page reads: a browser keeps six connections to a server, and a stream a camera would use them up.
+    router = Told()
+    call = serving(router)
+    call("PUT", "/api/cameras/dock", DOCK)
+    live = call("GET", "/api/live.mjpg", stream=True)
+    _until(lambda: ("pictures", "dock", server._EVERY) in router.told, "asking for pictures of the camera there")
+    call("PUT", "/api/cameras/yard", {"source": "rtsp://10.0.0.21/1"})  # added while it is watched: drawn too
+    _until(lambda: router.told[-1] == ("pictures", "yard", server._EVERY), "asking for pictures of the new camera")
+    for camera, shade in (("yard", 10), ("dock", 20), ("yard", 30)):
+        router.updates.put(Update(camera, 0, 1.0, {}, picture=_jpeg(shade)))
+        assert _part(live) == (camera, _jpeg(shade))
+    router.updates.put(Update("gone", 0, 1.0, {}, picture=_jpeg(40)))  # a camera removed meanwhile: not sent
+    router.updates.put(Update("dock", 1, 1.0, {}, picture=_jpeg(60)))
+    assert _part(live) == ("dock", _jpeg(60))
+    live.close()
+    router.updates.put(Update("dock", 2, 1.0, {}, picture=_jpeg(70)))
+    _until(lambda: sorted(router.told[-2:]) == [("pictures", "dock", None), ("pictures", "yard", None)], "stopping")
+
+
+def test_only_those_who_know_the_token_are_served(serving, caplog):
+    caplog.set_level("INFO", logger="tamserve")
     call = serving(Told(), token=TOKEN.encode())
     assert call("GET", "/api/cameras")[0] == 401 and call("GET", "/")[0] == 401
     assert call("GET", "/api/cameras", headers={"Authorization": "Bearer wrong " + TOKEN})[0] == 401
@@ -236,6 +281,10 @@ def test_only_those_who_know_the_token_are_served(serving):
     mine = {"Cookie": cookie.split(";")[0]}
     assert call("GET", "/api/cameras", headers=mine)[0] == 200
     assert call("PUT", "/api/cameras/dock", DOCK, {**mine, "Origin": "http://evil.example"})[0] == 403
+    assert "tamserve_" in cookie  # named for this server's port: a browser shares cookies between a machine's ports
+    assert "303" in caplog.text and "long enough" not in caplog.text  # the token is in no line of the log
+    with pytest.raises(ValueError, match="needs a token"):
+        server.server(Told(), "0.0.0.0", 0)
 
 
 def test_without_a_token_only_this_machine_is_answered(serving):
@@ -256,9 +305,13 @@ def test_cameras_are_kept_between_runs(serving, tmp_path):
     call("PUT", "/api/cameras/yard", {"source": "rtsp://10.0.0.21/1"})
     call("DELETE", "/api/cameras/yard")
     assert stat.S_IMODE(os.stat(saved).st_mode) == 0o600  # addresses can hold passwords
+    kept = json.loads(saved.read_text())
+    saved.write_text(json.dumps({"bad name": DOCK, **kept, "yard": {"source": "rtsp://10.0.0.21/1"}}))
     again = Told()
-    assert serving(again, saved=saved)("GET", "/api/cameras")[1]["cameras"]["dock"]["track"] == ["person", "forklift"]
-    assert [t[:3] for t in again.told] == [("add_camera", "dock", DOCK["source"])]
+    assert sorted(serving(again, saved=saved)("GET", "/api/cameras")[1]["cameras"]) == ["dock", "yard"]
+    assert [t[:3] for t in again.told] == [("add_camera", "dock", DOCK["source"]),
+                                           ("add_camera", "yard", "rtsp://10.0.0.21/1")]
+    assert "bad name" in json.loads(saved.read_text())  # reading the file does not write it: nothing is lost by a start
 
 
 def test_a_video_is_tracked_by_name_from_the_web_api(serving, tmp_path):
@@ -277,6 +330,7 @@ def test_a_video_is_tracked_by_name_from_the_web_api(serving, tmp_path):
             kind, event = _event(events)
             seen += [event] if kind == "frame" else []
         events.close()
+        assert call("GET", "/api/events?camera=other", stream=True).status == 200  # a listener of another camera
         assert [e["frame"] for e in seen] == list(range(len(frames)))
         for e in seen:
             assert sorted(o["name"] for o in e["objects"]) == ["red", "yellow"]

@@ -13,6 +13,7 @@ leaves them except as the small pictures a viewer asks for.
                                            ?camera=<name> for one, ?masks=1 to get each object's mask too
   GET    /api/cameras/<name>/live.mjpg     the camera with what is tracked drawn on it, as any browser plays it
   GET    /api/cameras/<name>/picture.jpg   one such picture
+  GET    /api/live.mjpg                    every camera's pictures in one answer, each marked with its camera
 """
 from __future__ import annotations
 
@@ -51,11 +52,14 @@ _LOCAL = ("127.0.0.1", "localhost", "::1")
 
 
 def _masked(source: str) -> str:
-    """A camera's address without the name and password it may hold."""
-    parts = urlsplit(source)
-    if not parts.username and not parts.password:
-        return source
-    return urlunsplit(parts._replace(netloc="***@" + parts.netloc.rpartition("@")[2]))
+    """A camera's address without the name and password it may hold, before the host or after a question mark."""
+    try:
+        parts = urlsplit(source)
+        hidden = "***@" if parts.username or parts.password else ""
+        return urlunsplit(parts._replace(netloc=hidden + parts.netloc.rpartition("@")[2],
+                                         query="***" if parts.query else "", fragment=""))
+    except ValueError:  # not an address urlsplit can read: nothing of it is shown
+        return "***"
 
 
 class Cameras:
@@ -63,22 +67,26 @@ class Cameras:
     everyone listening."""
 
     def __init__(self, router, saved: Path | None = None):
-        self.router, self.saved = router, saved
+        self.router, self.saved = router, None
         self.lock = threading.RLock()
         self.asked: dict = {}     # name -> {"source", "track", "look_every"}
         self.counts: dict = {}    # name -> {what was named: how many are in view}
         self.pictures: dict = {}  # name -> (a number that grows with each picture, the JPEG)
         self.drawn = threading.Condition()
         self.watching: collections.Counter = collections.Counter()  # name -> viewers of its pictures
-        self.listeners: dict = {}  # a listener's queue -> whether it wants masks
+        self.everything = 0        # viewers of every camera's pictures
+        self.drawing: set = set()  # the cameras whose worker has been asked for pictures
+        self.listeners: dict = {}  # a listener's queue -> (whether it wants masks, the cameras it wants or None)
         self.streams = threading.BoundedSemaphore(_STREAMS)
         self.closing = threading.Event()
+        self.count = 0             # pictures so far
         if saved is not None and saved.exists():
             for name, camera in json.loads(saved.read_text()).items():
                 try:
                     self.put(name, camera)
                 except Exception as e:  # one bad entry must not keep the others out
                     log.warning("camera %s from %s was not added: %s", name, saved, e)
+        self.saved = saved  # only now: the file is not written over while it is being read
         threading.Thread(target=self._pump, daemon=True).start()
 
     def put(self, name: str, wanted: dict) -> dict:
@@ -102,28 +110,27 @@ class Cameras:
                 raise ValueError('"look_every" is a whole number of frames, at least 1')
             track = list(dict.fromkeys(t.strip() for t in track))
             if old is not None and old["source"] != source:
-                self.router.remove_camera(name)
+                self.remove(name)
                 old = None
             if old is None:
                 live = source.lower().startswith(_NETWORK)  # a file is tracked frame by frame, to its end
                 self.router.add_camera(name, source, skip=live, track=track, look_every=look_every)
-                if self.watching[name]:
-                    self.router.pictures(name, _EVERY, _WIDTH)
             else:
                 self.router.track(name, track, look_every=look_every)
             self.asked[name] = {"source": source, "track": track, "look_every": look_every}
             self.counts.pop(name, None)
+            self._drawn_for([name])
             self._save()
             return self.about(name)
 
     def remove(self, name: str) -> None:
         with self.lock:
-            if name not in self.asked:
-                raise KeyError(name)
-            self.router.remove_camera(name)
-            del self.asked[name]
+            del self.asked[name]  # KeyError if there is none
             self.counts.pop(name, None)
+            self.drawing.discard(name)
             self._save()
+            with contextlib.suppress(KeyError):
+                self.router.remove_camera(name)
         with self.drawn:
             self.pictures.pop(name, None)
             self.drawn.notify_all()
@@ -138,36 +145,55 @@ class Cameras:
         return cameras[name] if name is not None else {"cameras": cameras, "workers": status["workers"]}
 
     @contextlib.contextmanager
-    def watched(self, name: str):
-        """While someone watches a camera, its worker draws pictures of it."""
+    def watched(self, name: str | None = None):
+        """While someone watches a camera, its worker draws pictures of it. No name: every camera."""
         with self.lock:
-            if name not in self.asked:
+            if name is not None and name not in self.asked:
                 raise KeyError(name)
             self.watching[name] += 1
-            if self.watching[name] == 1:
-                self.router.pictures(name, _EVERY, _WIDTH)
+            self.everything = self.watching[None]
+            self._drawn_for([name] if name is not None else self.asked)
         try:
             yield
         finally:
             with self.lock:
                 self.watching[name] -= 1
-                if not self.watching[name] and name in self.asked:
-                    self.router.pictures(name, None)
+                self.everything = self.watching[None]
+                self._drawn_for([name] if name is not None else self.asked)
 
-    def picture_after(self, name: str, seen, timeout: float):
-        """A camera's newest picture once it is not the one numbered `seen`: (its number, the JPEG).
-        None if the camera has gone; the one already seen if no newer came in time."""
+    def _drawn_for(self, names):
+        """Asks for pictures of those of `names` that someone is watching, and stops the rest. Under the lock."""
+        for name in list(names):
+            wanted = name in self.asked and bool(self.everything or self.watching[name])
+            if wanted and name not in self.drawing:
+                with self.drawn:
+                    self.pictures.pop(name, None)  # one drawn for an earlier viewer is not shown as now
+                self.router.pictures(name, _EVERY, _WIDTH)
+                self.drawing.add(name)
+            elif not wanted and name in self.drawing:
+                self.drawing.discard(name)
+                self.router.pictures(name, None)
+
+    def pictures_after(self, name, seen: int, timeout: float):
+        """The pictures drawn since the one numbered `seen`, oldest first, as (number, camera, JPEG):
+        of one camera, or with no name of every camera. Empty if none came in time; None if the
+        camera has gone."""
+        def gone():
+            return self.closing.is_set() or (name is not None and name not in self.asked)
+
+        def new():
+            return sorted((k, n, drawn) for n, (k, drawn) in self.pictures.items() if k > seen and name in (None, n))
+
         with self.drawn:
-            self.drawn.wait_for(lambda: self.closing.is_set() or name not in self.asked
-                                or self.pictures.get(name, (seen,))[0] != seen, timeout)
-            return None if self.closing.is_set() or name not in self.asked else self.pictures.get(name, (seen, None))
+            self.drawn.wait_for(lambda: gone() or new(), timeout)
+            return None if gone() else new()
 
     @contextlib.contextmanager
-    def listening(self, masks: bool):
-        """A queue of (kind, event) as they happen; the oldest are dropped if it is not read."""
+    def listening(self, masks: bool, cameras=None):
+        """A queue of (kind, event) as they happen, of `cameras` or of all; the oldest are dropped if it is not read."""
         events: queue.Queue = queue.Queue(maxsize=_BEHIND)
         with self.lock:
-            self.listeners[events] = masks
+            self.listeners[events] = (masks, cameras)
         try:
             yield events
         finally:
@@ -190,51 +216,62 @@ class Cameras:
 
     def _pump(self):
         """The router's updates, turned into pictures for viewers and events for listeners."""
-        count = 0
         for u in self.router.results():
-            if u.picture is not None:
-                count += 1
-                with self.drawn:
-                    self.pictures[u.camera] = (count, u.picture)
-                    self.drawn.notify_all()
-                continue
-            if u.names is not None:
-                objects = [{"id": obj, "name": u.names[obj], "box": list(mask.box), "area": mask.area}
-                           for obj, mask in u.masks.items() if mask.box]
-                kind, event = "frame", {"camera": u.camera, "frame": u.frame, "time": u.time, "objects": objects}
-            elif u.status or u.error:
-                kind, event = "status", {"camera": u.camera, "status": u.status or "error", "detail": u.error}
-            else:
-                continue
-            with self.lock:
-                if kind == "frame":
-                    self.counts[u.camera] = dict(collections.Counter(o["name"] for o in objects))
-                listeners = list(self.listeners.items())
-            full = None
-            for events, masks in listeners:
-                if masks and kind == "frame":
-                    if full is None:  # worked out once, and only when someone wants it
-                        full = {**event, "objects": [{**o, "mask": u.masks[o["id"]].coco()} for o in objects]}
-                    item = (kind, full)
-                else:
-                    item = (kind, event)
-                while True:
-                    try:
-                        events.put_nowait(item)
-                        break
-                    except queue.Full:
-                        with contextlib.suppress(queue.Empty):
-                            events.get_nowait()
+            try:
+                self._take(u)
+            except Exception:  # one update that cannot be told must not end the telling
+                log.exception("an update from camera %s was dropped", u.camera)
         self.close()
+
+    def _take(self, u):
+        if u.camera not in self.asked:
+            return  # the last words of a camera that has been removed
+        if u.picture is not None:
+            with self.drawn:
+                self.count += 1
+                self.pictures[u.camera] = (self.count, u.picture)
+                self.drawn.notify_all()
+            return
+        if u.names is not None:
+            objects = [{"id": obj, "name": u.names[obj], "box": list(mask.box), "area": mask.area}
+                       for obj, mask in u.masks.items() if mask.box]
+            kind, event = "frame", {"camera": u.camera, "frame": u.frame, "time": u.time, "objects": objects}
+        elif u.status or u.error:
+            kind, event = "status", {"camera": u.camera, "status": u.status or "error", "detail": u.error}
+        else:
+            return
+        with self.lock:
+            if kind == "frame":
+                self.counts[u.camera] = dict(collections.Counter(o["name"] for o in objects))
+            listeners = [(events, masks) for events, (masks, cameras) in self.listeners.items()
+                         if cameras is None or u.camera in cameras]
+        full = None
+        for events, masks in listeners:
+            if masks and kind == "frame":
+                if full is None:  # worked out once, and only when someone wants this camera's
+                    full = {**event, "objects": [{**o, "mask": u.masks[o["id"]].coco()} for o in objects]}
+                item = (kind, full)
+            else:
+                item = (kind, event)
+            while True:
+                try:
+                    events.put_nowait(item)
+                    break
+                except queue.Full:
+                    with contextlib.suppress(queue.Empty):
+                        events.get_nowait()
 
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "tamserve"
-    protocol_version = "HTTP/1.1"
+    timeout = 30  # seconds a caller may say nothing, or take nothing of what is sent, before it is let go
 
-    def log_message(self, format, *args):  # not every picture and every poll of the page
-        if self.command != "GET" or not str(args[1] if len(args) > 1 else "").startswith("2"):
-            log.info("%s %s", self.address_string(), format % args)
+    def log_request(self, code="-", size="-"):  # not every picture and every poll of the page, and never a token
+        if self.command != "GET" or not str(getattr(code, "value", code)).startswith("2"):
+            log.info("%s %s %s %s", self.address_string(), self.command, urlsplit(getattr(self, "path", "")).path, code)
+
+    def log_message(self, format, *args):
+        log.info("%s %s", self.address_string(), re.sub(r"token=[^&\s\"']+", "token=***", format % args))
 
     def do_GET(self):
         self._serve()
@@ -254,8 +291,10 @@ class _Handler(BaseHTTPRequestHandler):
             path = [p for p in url.path.split("/") if p]
             if self.command == "GET" and not path:
                 return self._send(HTTPStatus.OK, self.server.page, "text/html; charset=utf-8")
-            if path[:2] == ["api", "events"] and len(path) == 2 and self.command == "GET":
+            if path == ["api", "events"] and self.command == "GET":
                 return self._events(query)
+            if path == ["api", "live.mjpg"] and self.command == "GET":
+                return self._pictures(None, once=False)
             if path[:2] != ["api", "cameras"] or len(path) > 4:
                 raise LookupError
             if len(path) == 2 and self.command == "GET":
@@ -271,7 +310,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._pictures(path[2], once=path[3] == "picture.jpg")
             raise LookupError
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            self.close_connection = True  # whoever asked has gone
+            pass  # whoever asked has gone, or stopped taking what was sent
         except (KeyError, LookupError):
             self._json({"error": "there is nothing at this address"}, HTTPStatus.NOT_FOUND)
         except ValueError as e:
@@ -299,19 +338,22 @@ class _Handler(BaseHTTPRequestHandler):
             # Kept by the browser from here on, so the address bar and the page's own requests need not carry it.
             self.send_response(HTTPStatus.SEE_OTHER)
             self.send_header("Location", urlsplit(self.path).path)
-            self.send_header("Set-Cookie", f"tamserve={given}; Path=/; HttpOnly; SameSite=Strict")
+            self.send_header("Set-Cookie", f"{self._cookie()}={given}; Path=/; HttpOnly; SameSite=Strict")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return False
         sent = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
         for part in self.headers.get("Cookie", "").split(";"):
-            if part.strip().startswith("tamserve="):
-                sent = sent or part.strip()[len("tamserve="):]
+            if part.strip().startswith(self._cookie() + "="):
+                sent = sent or part.strip().partition("=")[2]
         if sent and hmac.compare_digest(sent.encode(), token):
             return True
         self._json({"error": "this server needs its token: send it as 'Authorization: Bearer <token>', "
                              "or open the page once with ?token=<token>"}, HTTPStatus.UNAUTHORIZED)
         return False
+
+    def _cookie(self):
+        return f"tamserve_{self.server.server_address[1]}"  # a browser shares cookies between a machine's ports
 
     def _body(self):
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
@@ -344,11 +386,9 @@ class _Handler(BaseHTTPRequestHandler):
             yield False
             return
         try:
-            self.close_connection = True
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", kind)
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "close")
             self.send_header("X-Accel-Buffering", "no")  # a proxy in front must pass each piece on as it comes
             self.end_headers()
             yield True
@@ -356,41 +396,44 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.app.streams.release()
 
     def _events(self, query):
-        app, only = self.server.app, query.get("camera")
+        app = self.server.app
         masks = query.get("masks", ["0"])[0] not in ("", "0", "false")
-        with app.listening(masks) as events, self._stream("text/event-stream") as open_:
+        with app.listening(masks, query.get("camera")) as events, self._stream("text/event-stream") as open_:
             while open_ and not app.closing.is_set():
                 try:
                     kind, event = events.get(timeout=_QUIET)
                 except queue.Empty:
                     self.wfile.write(b": still here\n\n")  # also how a listener that has gone is noticed
                     continue
-                if only is None or event["camera"] in only:
-                    self.wfile.write(f"event: {kind}\ndata: {json.dumps(event)}\n\n".encode())
+                self.wfile.write(f"event: {kind}\ndata: {json.dumps(event)}\n\n".encode())
 
     def _pictures(self, name, once):
         app = self.server.app
         with app.watched(name):
             if once:
-                found = app.picture_after(name, None, timeout=10)
-                if not found or found[1] is None:
+                found = app.pictures_after(name, 0, timeout=10)
+                if not found:
                     return self._json({"error": "no picture of it came in time"}, HTTPStatus.SERVICE_UNAVAILABLE)
-                return self._send(HTTPStatus.OK, found[1], "image/jpeg")
+                return self._send(HTTPStatus.OK, found[-1][2], "image/jpeg")
             with self._stream("multipart/x-mixed-replace; boundary=frame") as open_:
-                seen = None
+                seen, last = 0, []
                 while open_:
-                    found = app.picture_after(name, seen, timeout=_QUIET)
+                    found = app.pictures_after(name, seen, timeout=_QUIET)
                     if found is None:
                         return
-                    seen, drawn = found
-                    if drawn is not None:  # the same one again after a quiet spell: a viewer that has gone is noticed
-                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n%b\r\n"
-                                         % (len(drawn), drawn))
+                    # After a quiet spell the last one goes again: that is how a viewer that has gone is noticed.
+                    for seen, camera, drawn in found or last:
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nX-Camera: %b\r\n"
+                                         b"Content-Length: %d\r\n\r\n%b\r\n" % (camera.encode(), len(drawn), drawn))
+                    last = found[-1:] or last
 
 
 def server(router, host: str, port: int, token: bytes | None = None, saved: Path | None = None):
     """The web server over `router`, ready for serve_forever(). token: the secret a caller
     must know, or None to answer callers on this machine only. saved: where cameras are kept."""
+    if token is None and host not in _LOCAL:
+        raise ValueError("answering beyond this machine needs a token: anyone who can reach it "
+                         "can watch its cameras and point it at addresses")
     httpd = ThreadingHTTPServer((host, port), _Handler)
     httpd.daemon_threads = True
     httpd.app, httpd.token = Cameras(router, saved), token
@@ -431,6 +474,8 @@ def run(args):
     if token is None and host.strip("[]") not in _LOCAL:
         sys.exit("tamserve serve: answering beyond this machine needs --token-file: anyone who can reach it "
                  "can watch its cameras and point it at addresses")
+    if args.workers == ["local"]:
+        args.workers = "local"
     if importlib.util.find_spec("cv2") is None:
         sys.exit("tamserve serve: reading cameras by their address needs OpenCV: pip install opencv-python-headless")
     names = {k: v for k, v in (("still", args.still), ("checkpoint", args.sam3)) if v} or True

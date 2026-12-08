@@ -100,9 +100,8 @@ def track(router, videos: list, names: list, out: Path, *, look_every: int = 3, 
             frames_per_s = capture.get(cv2.CAP_PROP_FPS)
             capture.release()
             open_[name] = _Tracks(video, out / f"{name}.json", names, size, frames_per_s, draw, cv2)
-            router.add_camera(name, str(video.resolve()), skip=False, track=names, look_every=look_every)
-            if draw:
-                router.pictures(name, every=0, width=None)
+            router.add_camera(name, str(video.resolve()), skip=False, track=names, look_every=look_every,
+                              pictures=(0, None) if draw else None)
 
     start()
     for u in router.results():

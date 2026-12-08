@@ -76,8 +76,8 @@ async function ask(method, name, body) {
 }
 
 function card(name) {
-  const view = $("div", {className: "view"}, $("span", {textContent: "waiting for its first frame"}),
-                 $("img", {src: at(name) + "/live.mjpg", alt: "camera " + name}))
+  const img = $("img", {alt: "camera " + name, hidden: true})
+  const view = $("div", {className: "view"}, $("span", {textContent: "waiting for its first frame"}), img)
   const state = $("span", {className: "state"}), speed = $("span", {className: "quiet"})
   const seen = $("div", {className: "seen"}), source = $("div", {className: "quiet"})
   const track = $("input", {ariaLabel: "what to find on " + name})
@@ -88,7 +88,43 @@ function card(name) {
   const el = $("article", {}, view, $("div", {className: "about"},
                $("div", {className: "top"}, $("b", {textContent: name}), state, speed), seen, source, change))
   grid.append(el)
-  return {el, state, speed, seen, source, track}
+  return {el, img, state, speed, seen, source, track}
+}
+
+// Every camera's pictures come in one answer that never ends, each part marked with its camera: a browser
+// keeps only six connections to a server, and a stream for each camera would use them up.
+async function watch() {
+  for (;;) {
+    try {
+      const reader = (await fetch("/api/live.mjpg")).body.getReader()
+      let held = new Uint8Array(0)
+      for (;;) {
+        const {done, value} = await reader.read()
+        if (done) break
+        const more = new Uint8Array(held.length + value.length)
+        more.set(held)
+        more.set(value, held.length)
+        held = more
+        for (;;) {  // every whole part held so far: its headers, an empty line, the JPEG
+          const head = new TextDecoder().decode(held.subarray(0, 400)), end = head.indexOf("\r\n\r\n")
+          const size = +(/Content-Length: (\d+)/.exec(head) || [])[1], name = (/X-Camera: (.+)\r/.exec(head) || [])[1]
+          if (end < 0 || held.length < end + 4 + size + 2) break
+          show(name, held.slice(end + 4, end + 4 + size))
+          held = held.subarray(end + 4 + size + 2)
+        }
+      }
+    } catch (e) { /* the server is away: try again */ }
+    await new Promise(again => setTimeout(again, 2000))
+  }
+}
+
+function show(name, jpeg) {
+  const c = cards.get(name)
+  if (!c) return
+  const before = c.img.src, now = URL.createObjectURL(new Blob([jpeg], {type: "image/jpeg"}))
+  c.img.onload = () => before.startsWith("blob:") && URL.revokeObjectURL(before)
+  c.img.src = now
+  c.img.hidden = false
 }
 
 async function refresh() {
@@ -119,5 +155,6 @@ document.getElementById("add").onsubmit = async e => {
 }
 refresh()
 setInterval(refresh, 1000)
+watch()
 </script>
 </html>

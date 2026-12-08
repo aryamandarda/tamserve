@@ -2673,7 +2673,7 @@ requires-dist = [
     { name = "hydra-core", specifier = ">=1.3.2" },
     { name = "iopath", specifier = ">=0.1.10" },
     { name = "numpy", specifier = ">=1.26" },
-    { name = "pillow", specifier = ">=9.4.0" },
+    { name = "pillow", specifier = ">=10.1.0" },
     { name = "psutil", marker = "sys_platform == 'linux' and extra == 'sam3'" },
     { name = "pyobjc-framework-coreml", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=10" },
     { name = "sam3", marker = "sys_platform == 'linux' and extra == 'sam3'", specifier = ">=0.1.4" },

@@ -283,3 +283,13 @@ def test_a_video_is_tracked_by_name_from_the_web_api(serving, tmp_path):
             assert all(_coco_area(o["mask"]) == o["area"] > 0 for o in e["objects"])
         about = call("GET", "/api/cameras/discs")[1]
         assert about["in_view"] == {"red": 1, "yellow": 1} and about["source"] == path
+
+
+def test_the_command_has_its_three_parts(capsys):
+    from tamserve import cli
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    said = capsys.readouterr().out
+    assert all(part in said for part in ("serve", "track", "worker"))
+    with pytest.raises(SystemExit, match="needs --token-file"):  # it does not answer a network without a token
+        cli.main(["serve", "--listen", "0.0.0.0:8000"])

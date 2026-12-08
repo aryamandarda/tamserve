@@ -19,6 +19,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import hmac
+import importlib.util
 import json
 import logging
 import os
@@ -430,10 +431,15 @@ def run(args):
     if token is None and host.strip("[]") not in _LOCAL:
         sys.exit("tamserve serve: answering beyond this machine needs --token-file: anyone who can reach it "
                  "can watch its cameras and point it at addresses")
+    if importlib.util.find_spec("cv2") is None:
+        sys.exit("tamserve serve: reading cameras by their address needs OpenCV: pip install opencv-python-headless")
     names = {k: v for k, v in (("still", args.still), ("checkpoint", args.sam3)) if v} or True
     options = {"compile": {"best": True}.get(args.compile, args.compile)} if args.compile else {}
     log.info("starting the workers; with --compile this takes minutes the first time")
-    router = Router(args.model, args.workers, token=workers, names=names, **options)
+    try:
+        router = Router(args.model, args.workers, token=workers, names=names, **options)
+    except (RuntimeError, ValueError, OSError) as e:  # the worker's own output says more
+        sys.exit(f"tamserve serve: {e}")
     httpd = server(router, host.strip("[]"), int(port), token, Path(args.cameras) if args.cameras else None)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=httpd.shutdown, daemon=True).start())
     log.info("serving on http://%s:%s", host, port)

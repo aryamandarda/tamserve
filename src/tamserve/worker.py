@@ -395,28 +395,36 @@ class _Worker:
         asked[2] = time.monotonic()
         by = -(-frame.shape[1] // width) if width else 1  # every `by`-th pixel makes it narrow enough
         job = (camera, when, frame, by, {obj: m[::by, ::by].cpu().numpy() for obj, m in masks.items()}, names)
+        self._hand_over(job, wait=not self.cameras[camera].skip)  # a live camera does not wait for its pictures
+
+    def _hand_over(self, job, wait):
+        """To the thread that draws. If it is busy: wait for it, or pass this one over."""
         while not self.over.is_set():
             try:
-                return self.drawing.put(job, timeout=0 if self.cameras[camera].skip else 0.5)
+                return self.drawing.put(job, timeout=0.5 if wait else 0)
             except queue.Full:
-                if self.cameras[camera].skip:
-                    return  # a live camera does not wait for its pictures: this one is passed over
+                if not wait:
+                    return
 
     def _draw(self):
         """The thread that draws: pictures cost the loop that tracks only the handing over."""
         while not self.over.is_set():
             try:
-                camera, (n, t), frame, by, masks, names = self.drawing.get(timeout=0.5)
+                job = self.drawing.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
+                if isinstance(job, Update):  # a camera's end, in its place after its last picture
+                    self._emit(("updates", [job]))
+                    continue
+                camera, (n, t), frame, by, masks, names = job
                 small = np.asarray(Image.fromarray(frame).reduce(by)) if by > 1 else frame
                 drawn = picture.jpeg(picture.draw(small, masks, names))
                 self._emit(("updates", [Update(camera, n, t, {}, picture=drawn)]))
             except (OSError, EOFError):
                 return self.over.set()  # the router has gone
             except Exception as e:
-                log.warning("no picture of camera %s: %s: %s", camera, type(e).__name__, e)
+                log.warning("no picture of camera %s: %s: %s", job[0], type(e).__name__, e)
 
     def _named(self, camera):
         return self.tracker is not None and camera in self.tracker.prompts
@@ -458,7 +466,11 @@ class _Worker:
             if item is None:
                 if not cam.reported and cam.done():
                     cam.reported = True
-                    updates.append(Update(name, None, None, {}, error=cam.error, ended=True, status="ended"))
+                    ended = Update(name, None, None, {}, error=cam.error, ended=True, status="ended")
+                    if name in self.asked:  # after the pictures of it still being drawn
+                        self._hand_over(ended, wait=True)
+                    else:
+                        updates.append(ended)
                 continue
             n, t, frames[name] = item
             when[name] = (n, t)

@@ -22,7 +22,8 @@ def test_videos_are_tracked_into_a_file_each(tmp_path):
         # Two at a time, so the third starts when one ends.
         failed = recorded.track(router, [one, str(broken), same_name], ["red", "yellow"], out, look_every=4,
                                 draw=True, at_once=2, say=said.append)
-    assert failed == 1 and len(said) == 3 and sum("not tracked" in line for line in said) == 1
+    assert failed == 1 and len(said) == 4 and sum("not tracked" in line for line in said) == 1
+    assert said[-1].startswith(f"3 videos, {len(frames) + len(fewer)} frames in ")
     assert sorted(p.name for p in out.iterdir()) == ["discs.json", "discs.tracked.mp4", "discs_.json",
                                                      "discs_.tracked.mp4"]  # nothing half written is left
     for name, (h, w), n, colours in (("discs", (96, 128), len(frames), ["red", "yellow"]),

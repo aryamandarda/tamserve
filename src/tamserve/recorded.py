@@ -86,7 +86,7 @@ def track(router, videos: list, names: list, out: Path, *, look_every: int = 3, 
     import cv2  # the workers read the files with it too
 
     out.mkdir(parents=True, exist_ok=True)
-    waiting, open_, taken, failed = deque(videos), {}, set(), 0
+    waiting, open_, taken, failed, frames, started = deque(videos), {}, set(), 0, 0, time.perf_counter()
 
     def start():
         while waiting and len(open_) < at_once:
@@ -114,6 +114,7 @@ def track(router, videos: list, names: list, out: Path, *, look_every: int = 3, 
             tracks.frame(u)
         elif u.ended:
             failed += bool(u.error) or not tracks.frames
+            frames += tracks.frames
             say(tracks.close(u.error))
             del open_[u.camera]
             router.remove_camera(u.camera)
@@ -122,6 +123,8 @@ def track(router, videos: list, names: list, out: Path, *, look_every: int = 3, 
                 break
         elif u.error:
             log.warning("%s: %s", tracks.video, u.error)
+    took = time.perf_counter() - started
+    say(f"{len(videos)} videos, {frames} frames in {took:.0f} s: {frames / took:.1f} frames/s")
     return failed
 
 

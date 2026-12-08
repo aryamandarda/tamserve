@@ -115,10 +115,10 @@ class Cameras:
             if old is None:
                 live = source.lower().startswith(_NETWORK)  # a file is tracked frame by frame, to its end
                 self.router.add_camera(name, source, skip=live, track=track, look_every=look_every)
+                self.counts.pop(name, None)
             else:
                 self.router.track(name, track, look_every=look_every)
             self.asked[name] = {"source": source, "track": track, "look_every": look_every}
-            self.counts.pop(name, None)
             self._drawn_for([name])
             self._save()
             return self.about(name)

@@ -142,7 +142,7 @@ async function refresh() {
     c.state.textContent = camera.state
     c.speed.textContent = camera.frames_per_s ? `${camera.frames_per_s} frames/s · ${Math.round(camera.delay_ms)} ms behind` : ""
     c.seen.textContent = found.length ? found.map(([what, n]) => `${n} ${what}`).join(" · ")
-      : camera.track.length ? "nothing named is in view" : "tell it what to find"
+      : !camera.track.length ? "tell it what to find" : camera.state === "tracking" ? "nothing named is in view" : ""
     c.source.textContent = camera.source
     if (document.activeElement !== c.track) c.track.value = camera.track.join(", ")
   }

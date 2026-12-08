@@ -87,7 +87,7 @@ class _Local(_Outbox):
     """A worker process on this machine, which the router starts."""
     remote = False
 
-    def __init__(self, device, model, options, keep):
+    def __init__(self, device, model, options, keep, names=False):
         ctx = torch.multiprocessing.get_context("spawn")
         self.events, events = ctx.Pipe(duplex=False)
         commands, self.commands = ctx.Pipe(duplex=False)
@@ -97,7 +97,8 @@ class _Local(_Outbox):
             if visible is not None:
                 os.environ["CUDA_VISIBLE_DEVICES"] = visible
             try:
-                self.process = ctx.Process(target=serve, args=(commands, events, inner, model, options, keep), daemon=True)
+                self.process = ctx.Process(target=serve, args=(commands, events, inner, model, options, keep, names),
+                                           daemon=True)
                 self.process.start()
             finally:
                 if visible is not None and before is None:
@@ -193,6 +194,9 @@ class _Cam:
     skip: bool
     retry_for: float | None
     objects: dict = field(default_factory=dict)  # object -> its prompt, then its latest Mask
+    names: list = field(default_factory=list)    # what it is tracked by name for, in place of objects
+    look_every: int = 3
+    next_id: int = 1                             # the number its next named object gets, wherever it is tracked
     worker: int | None = None
     state: str = "starting"
     since: float = field(default_factory=time.time)
@@ -212,6 +216,12 @@ class Router:
     keep: frames each camera on this machine's workers keeps, for prompts made on
         a frame its worker has already passed (start(..., frame=n)). Workers on
         other machines take it as a command-line option.
+    names: True to track cameras by what you name on them (track()). Each worker on
+        this machine then also loads SAM 3, Meta's model that finds things by name
+        (Finder says what it needs). Or a dict of options: Tracker's `hold`, `start`
+        and `still`, Finder's `checkpoint` and `threshold`, and `finder`, something a
+        worker can call to get a finder of its own in place of SAM 3, picklable as a
+        camera's reader is. Workers on other machines are started with `--names`.
     Every other argument goes to the Engine of each worker on this machine, such
     as compile=True; workers on other machines are set up when they start.
 
@@ -220,7 +230,7 @@ class Router:
     """
 
     def __init__(self, model: str = "edgetam", workers="local", *, token: str | bytes | None = None,
-                 keep: int = 32, **options):
+                 keep: int = 32, names: bool | dict = False, **options):
         if workers == "local":
             workers = [f"cuda:{i}" for i in range(torch.cuda.device_count())]
             if not workers and torch.backends.mps.is_available():
@@ -232,7 +242,7 @@ class Router:
         if remote and not token:
             raise ValueError("workers on other machines need the token they were started with")
         self._token = wire.check_token(token) if remote else b""
-        self._model, self._options, self._keep = model, options, keep
+        self._model, self._options, self._keep, self._names = model, options, keep, names
         self.home: dict = {}  # camera -> index of its worker
         self._cams: dict = {}
         self._updates: queue.Queue = queue.Queue()
@@ -252,7 +262,7 @@ class Router:
                     self._specs.append(address)
             # Compiling, the first local worker goes alone and the others start from its compiled code.
             for group in ([local[:1], local[1:]] if options.get("compile") else [local]):
-                started = [_Local(d, model, options, keep) for d in group]
+                started = [_Local(d, model, options, keep, names) for d in group]
                 with self._lock:
                     self._workers += started
                     self._specs += group
@@ -262,7 +272,8 @@ class Router:
             self.close()
             raise
 
-    def add_camera(self, camera, source, *, skip: bool = True, retry_for: float | None = None) -> int:
+    def add_camera(self, camera, source, *, skip: bool = True, retry_for: float | None = None,
+                   track=None, look_every: int = 3) -> int:
         """Start reading a camera, on the worker with the most room; returns its index.
 
         source: an address OpenCV can open (rtsp://..., a file), which needs
@@ -278,13 +289,16 @@ class Router:
         retry_for: a network stream or a reader that fails is opened again, waiting
             1, 2, 4 ... and at most 60 s between tries, for this many seconds; for
             ever if left out. The camera keeps its objects meanwhile.
+        track, look_every: what to find on it by name and follow, from its first
+            frame on, as track() takes them.
         """
+        names = self._names_given(track or [], look_every)
         with self._lock:
             if camera in self._cams:
                 raise KeyError(f"camera {camera!r} is already added")
             i = self._place(source)
-            self._workers[i].send("add_camera", camera, source, skip, retry_for)
-            self._cams[camera] = _Cam(source, skip, retry_for, worker=i)
+            self._workers[i].send("add_camera", camera, source, skip, retry_for, names, look_every, 1)
+            self._cams[camera] = _Cam(source, skip, retry_for, names=names, look_every=look_every, worker=i)
             self.home[camera] = i
             self._workers[i].cameras.add(camera)
             return i
@@ -311,16 +325,41 @@ class Router:
         """
         with self._lock:
             cam = self._cams[self._known(camera)]
+            if cam.names:
+                raise ValueError(f"camera {camera!r} is tracked by name; an object there is started by naming it")
             cam.objects[obj] = prompt
             if cam.worker is not None:
                 self._workers[cam.worker].send("start", camera, obj, prompt, frame)
+
+    def track(self, camera, names, *, look_every: int = 3) -> None:
+        """Find everything you name on `camera` and follow it: "dog", or ["dog", "the red
+        mug"]. The camera's updates then also carry `names`, object -> the name it was
+        found for; objects are numbered from 1 on each camera, and an update with no
+        masks says nothing named is in view. Call it again to change what the camera
+        is asked for, which it takes up at its next look; no names stops it.
+
+        look_every: frames between the camera's looks (see Tracker).
+        The router must have been made with `names`. A camera is tracked by name or
+        from prompts (start()), not both.
+        """
+        names = self._names_given(names, look_every)
+        with self._lock:
+            cam = self._cams[self._known(camera)]
+            if names and cam.objects:
+                raise ValueError(f"camera {camera!r} has objects started from prompts; stop() them first")
+            cam.names, cam.look_every = names, look_every
+            if cam.worker is not None:
+                self._workers[cam.worker].send("track", camera, names, look_every, cam.next_id)
 
     def stop(self, camera, obj=None) -> None:
         """Stop tracking `obj`; with no object, everything on the camera."""
         with self._lock:
             cam = self._cams[self._known(camera)]
+            if cam.names and obj is not None:
+                raise ValueError(f"camera {camera!r} is tracked by name; change its names with track()")
             if obj is None:
                 cam.objects.clear()
+                cam.names = []
             else:
                 cam.objects.pop(obj, None)
             if cam.worker is not None:
@@ -333,7 +372,8 @@ class Router:
         Most carry masks. Some carry a `status` instead, with `error` saying why:
         "disconnected", "reconnecting" and "reconnected" as a camera's stream drops
         and comes back; "moved" when its worker was lost and another took it over,
-        its objects starting again from their last masks; "waiting" when no worker
+        its objects starting again from their last masks, or found again under new
+        numbers on a camera tracked by name; "waiting" when no worker
         can take it yet; "ended" when its stream is over or retry_for ran out.
         """
         while True:
@@ -352,7 +392,7 @@ class Router:
         cameras: name -> its worker, its state ("starting" until its first masks,
             "tracking", "reconnecting", "waiting" or "ended") and since when, masks
             per second and the median delay from decoding to here over the last 5 s,
-            when its last frame was decoded, and its objects.
+            when its last frame was decoded, its objects, and the names it is tracked by.
         workers: one entry each: where it is, whether it is running, how busy its
             GPU was over the last second, its cameras, and seconds since it was last heard.
         """
@@ -367,7 +407,7 @@ class Router:
                     "state": cam.state, "since": cam.since,
                     "frames_per_s": round(len(cam.seen) / _WINDOW, 1),
                     "delay_ms": round(1e3 * statistics.median(d for _, d in cam.seen), 1) if cam.seen else None,
-                    "last_frame": cam.last_frame, "objects": sorted(cam.objects, key=str)}
+                    "last_frame": cam.last_frame, "objects": sorted(cam.objects, key=str), "names": list(cam.names)}
             workers = [{"worker": w.device, "running": w.alive, "busy": round(w.busy, 2), "cameras": len(w.cameras),
                         "heard_s_ago": round(mono - w.heard, 1)} for w in self._workers]
         return {"cameras": cameras, "workers": workers}
@@ -388,6 +428,14 @@ class Router:
 
     def __exit__(self, *exc):
         self.close()
+
+    def _names_given(self, names, look_every):
+        names = [names] if isinstance(names, str) else list(dict.fromkeys(names))
+        if look_every < 1:
+            raise ValueError("look_every must be at least 1")
+        if names and not self._names and not any(w.remote for w in self._workers):
+            raise ValueError("this router was not made to track by name: Router(names=True)")
+        return names
 
     def _known(self, camera):
         if camera not in self._cams:
@@ -467,10 +515,12 @@ class Router:
             cam = self._cams.get(u.camera)
             if cam is None:
                 return
-            if u.masks:
+            if u.masks or u.names is not None:
                 for obj, mask in u.masks.items():
                     if obj in cam.objects:
                         cam.objects[obj] = mask
+                if u.names:
+                    cam.next_id = max(cam.next_id, max(u.names) + 1)
                 if u.time is not None:
                     cam.last_frame = u.time
                     cam.seen.append((time.time(), time.time() - u.time))
@@ -514,7 +564,8 @@ class Router:
             return
         w = self._workers[i]
         try:
-            w.send("add_camera", camera, cam.source, cam.skip, cam.retry_for)
+            # What it is tracked by name for is found again by the new worker's first look, under new numbers.
+            w.send("add_camera", camera, cam.source, cam.skip, cam.retry_for, cam.names, cam.look_every, cam.next_id)
             for obj, prompt in cam.objects.items():
                 w.send("start", camera, obj, prompt.array() if isinstance(prompt, Mask) else prompt, None)
         except Exception as e:  # that one is going too: it will be noticed, and this camera wait
@@ -536,7 +587,7 @@ class Router:
         while not self._closing.wait(wait_s):
             try:
                 if spec.partition(":")[0] in ("cpu", "cuda", "mps"):
-                    w = _Local(spec, self._model, self._options, self._keep)
+                    w = _Local(spec, self._model, self._options, self._keep, self._names)
                     w.ready()
                 else:
                     w = _Remote(spec, self._token, self._model)

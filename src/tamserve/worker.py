@@ -23,14 +23,16 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from tamserve import tracker as by_name
 from tamserve import wire
 from tamserve.engine import Box, Clicks, Engine
+from tamserve.finder import Finder
 from tamserve.models import MODELS, build_video_predictor
 from tamserve.wire import Mask, Update
 
 log = logging.getLogger("tamserve")
 
-_COMMANDS = ("add_camera", "remove_camera", "start", "stop")
+_COMMANDS = ("add_camera", "remove_camera", "start", "stop", "track")
 _ASIDE = "tamserve: catching up"  # the camera id an object is followed under while it catches up
 _SILENCE = 15.0  # seconds without a word from the router before a worker ends its session
 _FAILURES = 3    # failed steps in a row before a worker decides its GPU is broken and stops
@@ -234,22 +236,34 @@ class _Camera:
             self.lock.notify_all()
 
 
-def serve(commands, events, device, model, options, keep):
+def tracker_for(engine, names):
+    """The Tracker a worker follows named things with. names: True, or Router's `names` options."""
+    options = dict(names) if isinstance(names, dict) else {}
+    make = options.pop("finder", None)
+    sam3 = {k: options.pop(k) for k in ("checkpoint", "threshold") if k in options}
+    compile = "default" if engine.compiled else None
+    finder = make() if make else Finder(device=engine.device, compile=compile, **sam3)
+    return by_name.Tracker(engine, {}, finder=finder, look_every={}, **options)
+
+
+def serve(commands, events, device, model, options, keep, names=False):
     """A worker process: builds its engine, then tracks until it is told to close."""
     options = {k: v for k, v in options.items() if k != "gpu_masks"}  # masks are encoded where they are
     try:
         engine = Engine(build_video_predictor(device, model), gpu_masks=device != "cpu", **options)
+        tracker = tracker_for(engine, names) if names else None
     except Exception as e:
         traceback.print_exc()  # the whole story goes to the worker's error output; the router gets one line
         events.send(("error", f"{type(e).__name__}: {e}"))
         return
     events.send(("ready", None))
-    _Worker(engine, events, keep).run(commands)
+    _Worker(engine, events, keep, tracker).run(commands)
 
 
 class _Worker:
-    def __init__(self, engine, events, keep):
+    def __init__(self, engine, events, keep, tracker=None):
         self.engine, self.events, self.keep = engine, events, keep
+        self.tracker = tracker  # follows the cameras tracked by name, on the same engine; None if not started for it
         self.cameras: dict = {}  # camera -> _Camera
         self.waiting: dict = {}  # camera -> {object: (prompt, frame)}: starts on frames not reached yet
         self.fresh = threading.Event()
@@ -293,6 +307,8 @@ class _Worker:
     def forget(self):
         for cam in self.cameras.values():
             cam.stop()
+        for camera in list(self.tracker.prompts) if self.tracker else ():
+            self._untrack(camera)
         for camera in {c for c, _ in self.engine.tracks}:
             self.engine.drop(camera)
         self.cameras.clear()
@@ -322,20 +338,51 @@ class _Worker:
                 log.error("%d steps in a row failed; this worker's GPU looks broken, stopping", self.failures)
                 return
 
-    def add_camera(self, camera, source, skip, retry_for=None):
+    def add_camera(self, camera, source, skip, retry_for=None, names=(), look_every=3, next_id=1):
         if camera in self.cameras:
             self.remove_camera(camera)
         self.cameras[camera] = _Camera(camera, source, self.keep, skip, retry_for, self.fresh,
                                        self.engine.start_encoding)
         self.waiting[camera] = {}
+        if names:  # in the same command, so its first frame is already looked at
+            self.track(camera, names, look_every, next_id)
 
     def remove_camera(self, camera):
         self.cameras.pop(camera).stop()
         del self.waiting[camera]
+        self._untrack(camera)
         self.engine.drop(camera)
+
+    def track(self, camera, names, look_every, next_id):
+        """Follow everything named on a camera, new objects numbered from `next_id`. No names: stop."""
+        if self.tracker is None:
+            raise ValueError("this worker was not started to track by name: "
+                             "Router(names=True), or `tamserve worker --names`")
+        if camera not in self.cameras:
+            raise KeyError(camera)
+        if not names:
+            return self._untrack(camera)
+        if look_every < 1:
+            raise ValueError("look_every must be at least 1")
+        if not self._named(camera) and (self.waiting[camera] or any(c == camera for c, _ in self.engine.tracks)):
+            raise ValueError("it has objects started from prompts; stop them first")
+        self.tracker.prompts[camera], self.tracker.look_every[camera] = list(names), look_every
+        known = self.tracker.cameras.setdefault(camera, by_name._Camera())
+        known.next_id = max(known.next_id, next_id)
+
+    def _named(self, camera):
+        return self.tracker is not None and camera in self.tracker.prompts
+
+    def _untrack(self, camera):
+        if self._named(camera):
+            del self.tracker.prompts[camera]
+            self.tracker.look_every.pop(camera, None)
+            self.tracker.drop(camera)
 
     def start(self, camera, obj, prompt, frame):
         cam = self.cameras[camera]
+        if self._named(camera):
+            raise ValueError("it is tracked by name; an object there is started by naming it")
         if isinstance(prompt, np.ndarray):
             prompt = torch.from_numpy(prompt)
         self.waiting[camera].pop(obj, None)
@@ -343,6 +390,10 @@ class _Worker:
             self.waiting[camera][obj] = (prompt, frame)
 
     def stop(self, camera, obj):
+        if self._named(camera):
+            if obj is not None:
+                raise ValueError("it is tracked by name; an object there is stopped by taking its name away")
+            self._untrack(camera)
         self.engine.drop(camera, obj)
         if obj is None:
             self.waiting[camera].clear()
@@ -381,17 +432,34 @@ class _Worker:
                     seeds.setdefault(name, {})[obj] = prompt
         if frames:
             t0 = time.perf_counter()
-            try:
-                out = self.engine.step(frames, seeds)
-                updates += [Update(c, *when[c], encode(m)) for c, m in out.items() if m]
-                self.failures = 0
-            except Exception as e:
-                self.failures += 1
-                log.error("a step failed: %s: %s", type(e).__name__, e)
-                updates += [Update(c, *when[c], {}, error=f"{type(e).__name__}: {e}") for c in frames]
+            named = {c: f for c, f in frames.items() if self._named(c)}
+            prompted = {c: f for c, f in frames.items() if c not in named}
+            # Two passes over one engine: the tracker decides which of its cameras look and which only follow.
+            for some, step in ((prompted, lambda: self._prompted(prompted, seeds, when)),
+                               (named, lambda: self._by_name(named, when))):
+                if not some:
+                    continue
+                try:
+                    updates += step()
+                    self.failures = 0
+                except Exception as e:
+                    self.failures += 1
+                    log.error("a step failed: %s: %s", type(e).__name__, e)
+                    updates += [Update(c, *when[c], {}, error=f"{type(e).__name__}: {e}") for c in some]
             self.spent += time.perf_counter() - t0
         self._send(updates)
         return bool(frames)
+
+    def _prompted(self, frames, seeds, when):
+        return [Update(c, *when[c], encode(m)) for c, m in self.engine.step(frames, seeds).items() if m]
+
+    def _by_name(self, frames, when):
+        """Every frame is reported, with nothing on it too: what was there has gone."""
+        updates = []
+        for c, masks in self.tracker.step(frames).items():
+            known = self.tracker.names(c)
+            updates.append(Update(c, *when[c], encode(masks), names={obj: known[obj] for obj in masks}))
+        return updates
 
     def _catch_up(self, camera, obj, prompt, first, last):
         """Start `obj` on frame `first`, which the loop has passed, and follow it alone
@@ -457,6 +525,9 @@ def main(argv=None):
     w.add_argument("--compile", nargs="?", const="best", default=None,
                    help="compile for speed: on its own for the fastest setup, or a torch.compile mode")
     w.add_argument("--keep", type=int, default=32, help="frames each camera keeps, for prompts on frames already passed")
+    w.add_argument("--names", action="store_true",
+                   help='also load SAM 3, so a router can track cameras by what it names (needs "tamserve[sam3]")')
+    w.add_argument("--sam3", metavar="FILE", help="SAM 3's weights, if not from Hugging Face; implies --names")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s tamserve worker: %(message)s")
     if args.gpu is not None:  # before CUDA starts: this process then sees only that GPU
@@ -468,6 +539,8 @@ def main(argv=None):
     host, _, port = args.listen.rpartition(":")
     compile = {None: False, "best": True}.get(args.compile, args.compile)
     engine = Engine(build_video_predictor(args.device, args.model), gpu_masks=args.device != "cpu", compile=compile)
+    names = {"checkpoint": args.sam3} if args.sam3 else args.names
+    tracker = tracker_for(engine, names) if names else None
     gpu = torch.cuda.get_device_name() if args.device == "cuda" else "cpu"
     about = {"model": args.model, "compiled": bool(compile), "device": gpu, "version": version("tamserve")}
     listener = Listener((host, int(port)), family="AF_INET")
@@ -515,7 +588,7 @@ def main(argv=None):
     while True:
         conn, peer = arrivals.get()
         log.info("router connected from %s", peer)
-        healthy = _Worker(engine, _Wire(conn), args.keep).run(_Wire(conn))
+        healthy = _Worker(engine, _Wire(conn), args.keep, tracker).run(_Wire(conn))
         conn.close()
         taken.release()
         log.info("router gone; its cameras are forgotten")

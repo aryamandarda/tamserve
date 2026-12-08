@@ -1,4 +1,5 @@
 import functools
+import queue
 import threading
 import time
 from multiprocessing import Pipe
@@ -14,6 +15,7 @@ from tamserve import Engine, Router, build_video_predictor
 from tamserve import worker as worker_module
 from tamserve.worker import encode
 from test_engine import RED, YELLOW, _alone, _assert_tracked_like, _disc_at, _run, _video
+from test_tracker import TWO, ColourFinder, _colour_of, _frames
 
 # Two GPUs when the machine has them; otherwise both workers run on the CPU.
 DEVICES = ["cuda:0", "cuda:1"] if torch.cuda.device_count() > 1 else ["cpu", "cpu"]
@@ -277,3 +279,115 @@ def test_a_worker_tells_its_engine_of_each_frame_as_it_arrives():
     router.send(("close",))
     assert [k for what, k in seen if what == "arrived"] == [0, 1, 2]
     assert all(seen.index(("arrived", k)) < seen.index(("step", k)) for k in range(3))
+
+
+class Discs:
+    """A camera that shows a red and a yellow disc moving, for `frames` frames."""
+
+    def __init__(self, frames):
+        self.frames = iter(_frames(96, 128, frames, TWO))
+
+    def read(self):
+        return next(self.frames, None)
+
+
+def test_a_camera_is_tracked_by_what_is_named_on_it(tmp_path):
+    # On one worker, a camera tracked by name beside one tracked from a prompt: they share its engine.
+    folder, seeds, _ = _video(tmp_path / "b", 96, 128, 12, [RED], seed=1)
+    frames, seen, left = _frames(96, 128, 12, TWO), {"named": [], "prompted": []}, {"named", "prompted"}
+    with Router(workers=DEVICES[:1], names={"finder": ColourFinder}) as router:
+        router.add_camera("named", functools.partial(Discs, 12), skip=False, track=["red", "yellow"], look_every=5)
+        router.add_camera("prompted", functools.partial(Frames, folder), skip=False)
+        router.start("prompted", "disc", seeds[1].numpy(), frame=0)
+        for wrong in (lambda: router.start("named", 3, seeds[1].numpy()), lambda: router.stop("named", 1),
+                      lambda: router.track("prompted", "red"), lambda: router.track("named", "red", look_every=0)):
+            with pytest.raises(ValueError):
+                wrong()  # a camera is tracked by name or from prompts, not both
+        for u in router.results(timeout=300):
+            assert u.error is None, u.error
+            seen[u.camera].append(u)
+            left -= {u.camera} if u.ended else set()
+            if not left:
+                break
+        about = router.status()["cameras"]
+        assert about["named"]["names"] == ["red", "yellow"] and about["prompted"]["names"] == []
+    named = [u for u in seen["named"] if u.frame is not None]
+    assert [u.frame for u in named] == list(range(12))  # from its first frame on, none passed over
+    for u in named:
+        assert u.names == {1: "red", 2: "yellow"}
+        red, yellow = (torch.from_numpy(u.masks[k].array()) for k in (1, 2))
+        assert _colour_of(frames[u.frame], red)[0] > 150 and _colour_of(frames[u.frame], yellow)[1] > 150
+    prompted = [u for u in seen["prompted"] if u.masks]
+    assert len(prompted) == 12 and all(u.names is None and list(u.masks) == ["disc"] for u in prompted)
+
+
+def test_a_router_not_made_for_names_says_so():
+    router = Router.__new__(Router)
+    router._names, router._workers = False, [SimpleNamespace(remote=False)]
+    with pytest.raises(ValueError, match="names=True"):
+        router._names_given("red", 3)
+    assert router._names_given([], 3) == []
+
+
+def test_names_can_change_while_a_camera_runs():
+    # A worker driven by hand, so each frame arrives after the command before it has been taken in.
+    engine = Engine(build_video_predictor("cpu"))
+    ours, router = Pipe()
+    worker = worker_module._Worker(engine, ours, 2, worker_module.tracker_for(engine, {"finder": ColourFinder}))
+    feeds = {"a": queue.Queue(), "empty": queue.Queue()}
+    worker.add_camera("a", lambda: SimpleNamespace(read=feeds["a"].get), False, None, ["red"], 1, 5)
+    worker.add_camera("empty", lambda: SimpleNamespace(read=feeds["empty"].get), False, None, ["red"], 1, 1)
+    threading.Thread(target=worker.run, args=(ours,), daemon=True).start()
+    frames = iter(_frames(96, 128, 8, TWO))
+
+    def told(*command, until):
+        router.send(command)
+        deadline = time.time() + 30
+        while not until():
+            assert time.time() < deadline, command
+            time.sleep(0.01)
+
+    def answer(camera="a", frame=None, error=False):
+        feeds[camera].put(next(frames) if frame is None else frame)
+        while True:
+            assert router.poll(60)
+            kind, *rest = router.recv()
+            for u in rest[0] if kind == "updates" else []:
+                if u.camera == camera and (u.error is not None) == error:
+                    return u
+
+    assert answer().names == {5: "red"}  # numbered from where the router said
+    told("track", "a", ["red", "yellow"], 1, 6, until=lambda: worker.tracker.prompts["a"] == ["red", "yellow"])
+    assert answer().names == {5: "red", 6: "yellow"}
+    told("track", "a", ["yellow"], 1, 7, until=lambda: worker.tracker.prompts["a"] == ["yellow"])
+    assert answer().names == {6: "yellow"}  # red is forgotten at the next look
+    for command, why in ((("start", "a", "x", np.ones((96, 128), bool), None), "tracked by name"),
+                         (("stop", "a", 6), "tracked by name"), (("track", "a", ["red"], 0, 7), "look_every")):
+        router.send(command)
+        assert why in answer(frame=np.zeros((96, 128, 3), np.uint8), error=True).error
+    nothing = answer("empty", frame=_frames(96, 128, 1, [])[0])
+    assert nothing.masks == {} and nothing.names == {} and nothing.frame == 0  # nothing named is in view
+    told("track", "a", [], 1, 7, until=lambda: "a" not in worker.tracker.prompts)
+    assert not any(c == "a" for c, _ in engine.tracks)  # no names: nothing is followed there any more
+    bare = worker_module._Worker(engine, ours, 2)
+    bare.cameras["a"] = None
+    with pytest.raises(ValueError, match="--names"):
+        bare.track("a", ["red"], 3, 1)
+    router.send(("close",))
+
+
+def test_a_lost_worker_hands_over_a_camera_tracked_by_name():
+    with Router(workers=["cpu", "cpu"], names={"finder": ColourFinder}) as router:
+        router.add_camera("a", functools.partial(Discs, 40), skip=False, track=["red", "yellow"])
+        lost = router.home["a"]
+        for u in router.results(timeout=120):
+            if u.masks:
+                break
+        assert u.names == {1: "red", 2: "yellow"}
+        router._workers[lost].process.kill()  # as if it crashed
+        _statuses(router, "a", "moved")
+        assert router.home["a"] != lost
+        for u in router.results(timeout=120):
+            if u.camera == "a" and u.names and min(u.names) > 2:
+                break  # found again on the other worker, under numbers not used before
+        assert sorted(u.names.values()) == ["red", "yellow"]

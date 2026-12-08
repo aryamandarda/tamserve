@@ -354,5 +354,12 @@ def test_bad_settings_are_rejected(pred):
     for kw in ({"look_every": 0}, {"look_every": {"cam": 0}}, {"hold": -1}):
         with pytest.raises(ValueError):
             Tracker(Engine(pred), "red", finder=ColourFinder(), **kw)
-    with pytest.raises(ValueError):
-        Tracker(Engine(pred, gpu_masks=True), "red", finder=ColourFinder())
+
+
+def test_masks_can_stay_where_the_engine_makes_them(pred):
+    # As a Router's worker runs it (gpu_masks=True): the finder's outlines are moved to the engine's masks.
+    plain = _tracker(pred, ColourFinder(), look_every=3)
+    kept = Tracker(Engine(pred, gpu_masks=True), ["red", "yellow"], finder=ColourFinder(), look_every=3)
+    for f in _frames(96, 128, 8, TWO):
+        a, b = plain.step({"cam": f})["cam"], kept.step({"cam": f})["cam"]
+        assert sorted(a) == sorted(b) == [1, 2] and all(torch.equal(a[k], b[k].cpu()) for k in a)

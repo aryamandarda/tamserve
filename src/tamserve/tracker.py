@@ -162,8 +162,6 @@ class Tracker:
             _interval(look_every, c)  # raises below 1
         if hold < 0:
             raise ValueError("hold must be at least 0")
-        if engine.gpu_masks:
-            raise ValueError("Tracker needs an engine that returns masks on the CPU (gpu_masks=False)")
         self.engine, self.prompts = engine, prompts
         self.finder = finder if finder is not None else Finder(
             device=engine.device, compile="default" if engine.compiled else None)
@@ -223,6 +221,8 @@ class Tracker:
         seeds = {}
         wanted = [self._wanted(c) for c in looking]
         found = self.finder([frames[c] for c in looking], wanted) if looking else []
+        if self.engine.gpu_masks:  # outlines go where the engine's masks are: an object's mask is one or the other
+            found = [[m.to(self.engine.device) for m in masks] for masks in found]
         for k, c in enumerate(looking):
             cam = self.cameras[c]
             misses = max(1, math.ceil(_MISSED * (_TRIAL // every[c])))  # looks, of a trial's

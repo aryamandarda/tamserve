@@ -18,7 +18,7 @@ import torch
 
 from tamserve.engine import Box, Clicks
 
-PROTOCOL = 1  # raised whenever the messages change: a router and a worker must agree on it
+PROTOCOL = 2  # raised whenever the messages change: a router and a worker must agree on it
 TOKEN_MIN = 32
 _HEADER_MAX = 1 << 20    # bytes of JSON in one message
 _ARRAY_MAX = 64 << 20    # bytes in one array: the mask of a 4K frame is 8 MB
@@ -57,6 +57,7 @@ class Update(NamedTuple):
     error: str | None = None
     ended: bool = False   # the camera's stream has ended and all of it has been tracked
     status: str | None = None  # a change in how the camera is doing; error then says why (see Router.results)
+    names: dict | None = None  # on a camera tracked by name: object -> the name it was found for
 
 
 _TYPES = {"Box": Box, "Clicks": Clicks, "Mask": Mask, "Update": Update}

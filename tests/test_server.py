@@ -269,6 +269,15 @@ def test_one_answer_carries_every_cameras_pictures(serving):
     _until(lambda: sorted(router.told[-2:]) == [("pictures", "dock", None), ("pictures", "yard", None)], "stopping")
 
 
+def test_streams_beyond_the_limit_are_turned_away(serving, monkeypatch):
+    monkeypatch.setattr(server, "_STREAMS", 2)
+    call = serving(Told())
+    held = [call("GET", "/api/events", stream=True) for _ in range(2)]
+    assert [h.status for h in held] == [200, 200]
+    assert call("GET", "/api/events")[0] == 503 and call("GET", "/api/cameras")[0] == 200  # plain requests still go
+    held[0].close()
+
+
 def test_only_those_who_know_the_token_are_served(serving, caplog):
     caplog.set_level("INFO", logger="tamserve")
     call = serving(Told(), token=TOKEN.encode())

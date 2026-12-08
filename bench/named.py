@@ -7,6 +7,9 @@ Meta's SA-Co/VEval). Systems:
   named  tamserve's Tracker. Each sequence is a camera and all of them run together,
          so looks interleave as they would across live cameras.
   sam3   SAM 3's own video tracking as Meta ships it, one video and one prompt at a time
+  sam3.1 the same with SAM 3.1 (--sam31 sam3.1_multiplex.pt), which follows its objects in
+         shared passes; --sam3-rules gives it SAM 3's rules for showing and dropping objects.
+         A video Meta's code stops part way through is scored on what it answered until then.
 Scored with TrackEval (scripts/setup_trackeval.sh) as bench/people.py scores people.
 Cost is wall time per frame and prompt once the GPU has finished; reading frames from
 disk is not counted.
@@ -113,7 +116,14 @@ def run_named(args, seqs, train, prompts):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="data/saco", help="a folder laid out like MOTS20, a prompt.txt in each sequence")
-    ap.add_argument("--system", choices=["named", "sam3"], default="named")
+    ap.add_argument("--system", choices=["named", "sam3", "sam3.1"], default="named")
+    ap.add_argument("--sam31", help="path to sam3.1_multiplex.pt")
+    ap.add_argument("--max-objects", type=int, default=16, help="SAM 3.1's cap on objects (16 is Meta's default)")
+    ap.add_argument("--fa3", action="store_true", help="SAM 3.1 with FlashAttention 3, which needs an H100")
+    ap.add_argument("--sam3-rules", action="store_true",
+                    help="SAM 3.1 under SAM 3's rules for showing, hiding and dropping objects, not its builder's")
+    ap.add_argument("--on-gpu", action="store_true",
+                    help="Meta's trackers keep frames and state on the GPU, as they do by default")
     ap.add_argument("--sam3", help="path to sam3.pt; without it the weights come from Hugging Face")
     ap.add_argument("--model", default="sam2.1-large", help="the model that follows between looks")
     ap.add_argument("--look-every", type=int, default=3)
@@ -135,11 +145,14 @@ def main():
     train = Path(args.data) / "train"
     seqs = sequences(args.data)[::args.every_nth or 1]
     prompts = {s: (train / s / "prompt.txt").read_text().strip() for s in seqs}
-    name = "sam3" if args.system == "sam3" else (
+    metas = (args.system + ("-fa3" if args.fa3 else "") + ("-sam3rules" if args.sam3_rules else "")
+             + ("-ongpu" if args.on_gpu else "")
+             + (f"-max{args.max_objects}" if args.system == "sam3.1" and args.max_objects != 16 else ""))
+    name = metas if args.system != "named" else (
         f"named-{args.model}-every{args.look_every}" + (f"-hold{args.hold}" if args.hold != 300 else "")
         + ("-still" if args.still else "") + ("-share" if args.share else "") + ("-compiled" if args.compile else ""))
     late_lines = None
-    if args.system == "sam3":
+    if args.system != "named":
         timings = {}
         lines, cost = run_sam3(args, seqs, train, prompts, timings)
         for kind, some in (("something", True), ("nothing", False)):  # what a prompt costs when it names something, and not

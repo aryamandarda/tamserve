@@ -386,7 +386,7 @@ def test_names_can_change_while_a_camera_runs():
 
 def test_a_lost_worker_hands_over_a_camera_tracked_by_name():
     with Router(workers=["cpu", "cpu"], names={"finder": ColourFinder}) as router:
-        router.add_camera("a", functools.partial(Discs, 40), skip=False, track=["red", "yellow"])
+        router.add_camera("a", functools.partial(Discs, 40), skip=False, track=["red", "yellow"], pictures=(0, 64))
         lost = router.home["a"]
         for u in router.results(timeout=120):
             if u.masks:
@@ -395,8 +395,10 @@ def test_a_lost_worker_hands_over_a_camera_tracked_by_name():
         router._workers[lost].process.kill()  # as if it crashed
         _statuses(router, "a", "moved")
         assert router.home["a"] != lost
+        drawn = False
         for u in router.results(timeout=120):
-            if u.camera == "a" and u.names and min(u.names) > 2:
+            drawn = drawn or bool(u.picture)  # its pictures were asked of the new worker too
+            if u.camera == "a" and u.names and min(u.names) > 2 and drawn:
                 break  # found again on the other worker, under numbers not used before
         assert sorted(u.names.values()) == ["red", "yellow"]
 

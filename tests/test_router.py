@@ -443,3 +443,33 @@ def test_a_cameras_pictures_show_what_is_tracked_on_it():
             break
     assert not [u for u in late if u.picture]
     router.send(("close",))
+
+
+def test_no_camera_waits_behind_the_others_for_its_pictures():
+    # Six cameras hand a picture over in every round, faster than they are drawn. Each keeps one place in the
+    # line, taken by its newest frame, so the last camera of a round is drawn as often as the first.
+    ours, router = Pipe()
+    worker = worker_module._Worker(SimpleNamespace(tracks={}, drop=lambda *a: None), ours, keep=2)
+    worker.cameras = {c: object() for c in "abcdef"}
+    frame = np.zeros((8, 8, 3), np.uint8)
+    for n in range(3):
+        for c in worker.cameras:
+            worker._hand_over(c, ((n, 0.0), frame, 1, {}, None), wait=False)
+    assert list(worker.to_draw) == list("abcdef")
+    worker.cameras["c"] = object()  # removed and added again meanwhile: what was left of the old one is not sent
+    threading.Thread(target=worker._draw, daemon=True).start()
+    drawn = []
+    while len(drawn) < 5:
+        assert router.poll(10), drawn
+        drawn += [(u.camera, u.frame, Image.open(io.BytesIO(u.picture)).size) for u in router.recv()[1]]
+    assert drawn == [(c, 2, (8, 8)) for c in "abdef"]
+    # A camera asked for every frame waits for its last picture to be drawn, and its end comes after them.
+    for n in range(3):
+        worker._hand_over("a", ((n, 0.0), frame, 1, {}, None), wait=True)
+    worker._hand_over("a", worker_module.Update("a", None, None, {}, ended=True), wait=True)
+    told = []
+    while len(told) < 4:
+        assert router.poll(10), told
+        told += [(u.frame, u.ended) for u in router.recv()[1]]
+    assert told == [(0, False), (1, False), (2, False), (None, True)]
+    worker.over.set()

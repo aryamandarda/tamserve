@@ -267,7 +267,8 @@ class _Worker:
         self.cameras: dict = {}  # camera -> _Camera
         self.waiting: dict = {}  # camera -> {object: (prompt, frame)}: starts on frames not reached yet
         self.asked: dict = {}    # camera -> [seconds between its pictures, their width, when the last was taken]
-        self.drawing: queue.Queue = queue.Queue(maxsize=4)  # frames and masks for the thread that draws pictures
+        self.to_draw: dict = {}  # camera -> (the camera as it was, its next picture's frame and masks), oldest first
+        self.drawable = threading.Condition()  # guards to_draw, which the loop fills and the drawing thread empties
         self.fresh = threading.Event()
         self.over = threading.Event()  # the session is over
         self.sending = threading.Lock()  # the loop and the heartbeat both send
@@ -401,22 +402,25 @@ class _Worker:
         self._hand_over(camera, job, wait=every == 0 and not self.cameras[camera].skip)
 
     def _hand_over(self, camera, job, wait):
-        """To the thread that draws, with the camera as it is now: what is left of a camera
-        that has since been removed is not sent. If the thread is busy: wait, or pass this one over."""
-        while not self.over.is_set():
-            try:
-                return self.drawing.put((camera, self.cameras[camera], job), timeout=0.5 if wait else 0)
-            except queue.Full:
-                if not wait:
-                    return
+        """To the thread that draws, with the camera as it is now: what is left of a camera that has
+        since been removed is not sent. Each camera has one place in the line, so none is starved by
+        the others. If its last picture is not drawn yet: wait for that, or let this one take its place."""
+        with self.drawable:
+            while wait and camera in self.to_draw and not self.over.is_set():
+                self.drawable.wait(0.5)
+            self.to_draw[camera] = (self.cameras[camera], job)  # in the place of the one it replaces, if any
+            self.drawable.notify_all()
 
     def _draw(self):
         """The thread that draws: pictures cost the loop that tracks only the handing over."""
         while not self.over.is_set():
-            try:
-                camera, cam, job = self.drawing.get(timeout=0.5)
-            except queue.Empty:
-                continue
+            with self.drawable:
+                if not self.to_draw:
+                    self.drawable.wait(0.5)
+                    continue
+                camera = next(iter(self.to_draw))  # the camera that has waited longest
+                cam, job = self.to_draw.pop(camera)
+                self.drawable.notify_all()
             if self.cameras.get(camera) is not cam:
                 continue  # removed since, and perhaps added again under the same name
             try:

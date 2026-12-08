@@ -6,7 +6,6 @@ in and compact masks out, so video never leaves the worker that decodes it.
 over the network (main(), below)."""
 from __future__ import annotations
 
-import argparse
 import logging
 import math
 import os
@@ -565,10 +564,9 @@ class _Wire:
         wire.send(self.conn, message)
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(prog="tamserve")
-    sub = ap.add_subparsers(dest="command", required=True)
+def arguments(sub):
     w = sub.add_parser("worker", help="track cameras on one GPU for a Router on another machine")
+    w.set_defaults(run=run)
     w.add_argument("--listen", default="127.0.0.1:7300",
                    help="address and port to listen on; 0.0.0.0:7300 listens on every network this machine is on")
     w.add_argument("--token-file", required=True, help="a file holding the secret a router must know to connect")
@@ -581,7 +579,9 @@ def main(argv=None):
     w.add_argument("--names", action="store_true",
                    help='also load SAM 3, so a router can track cameras by what it names (needs "tamserve[sam3]")')
     w.add_argument("--sam3", metavar="FILE", help="SAM 3's weights, if not from Hugging Face; implies --names")
-    args = ap.parse_args(argv)
+
+
+def run(args):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s tamserve worker: %(message)s")
     if args.gpu is not None:  # before CUDA starts: this process then sees only that GPU
         os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
@@ -648,6 +648,3 @@ def main(argv=None):
         if not healthy:
             sys.exit("tamserve worker: the GPU kept failing; exiting so this worker can be restarted")
 
-
-if __name__ == "__main__":
-    main()

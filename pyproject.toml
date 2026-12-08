@@ -35,7 +35,7 @@ sam3 = [
 Repository = "https://github.com/aryamandarda/tamserve"
 
 [project.scripts]
-tamserve = "tamserve.worker:main"
+tamserve = "tamserve.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "opencv-python-headless>=4.8"]  # OpenCV: the router tests read cameras by address

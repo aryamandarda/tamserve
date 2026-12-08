@@ -42,7 +42,7 @@ def draw(frame: np.ndarray, masks: dict, names: dict | None = None) -> Image.Ima
         part[mask & ~inside] = tone
         labels.append((obj, int(xs[0]), int(ys[0])))
     picture = Image.fromarray(out)
-    pen, font = ImageDraw.Draw(picture), _font(max(11, frame.shape[0] // 40))
+    pen, font = ImageDraw.Draw(picture), _font(max(12, frame.shape[0] // 26))
     for obj, x, y in labels:
         label = f"{names[obj]} {obj}" if names and obj in names else str(obj)
         _, _, right, bottom = pen.textbbox((0, 0), label, font=font)

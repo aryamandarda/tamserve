@@ -60,6 +60,10 @@ def test_masks_travel_as_runs(device):
     for k, m in masks.items():
         assert np.array_equal(out[k].array(), m.numpy()) and out[k].area == int(m.sum())
     assert out["empty"].box is None and out["full"].box == (0, 0, 9, 6) and out["blob"].box == (3, 2, 7, 5)
+    if device == "cpu":  # as pycocotools writes these four masks
+        assert [out[k].coco()["counts"] for k in masks] == [
+            "f1", "0f1", "021O00000131MN0010O0041MO10O0O032", "d03300000:"]
+        assert out["blob"].coco()["size"] == [6, 9]
 
 
 def test_router_tracks_like_one_engine(tmp_path):

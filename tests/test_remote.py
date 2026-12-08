@@ -94,7 +94,7 @@ def workers(tmp_path):
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         logs.append(tmp_path / f"worker{i}.log")
-        procs.append(subprocess.Popen([sys.executable, "-m", "tamserve.worker", "worker", "--device", "cpu",
+        procs.append(subprocess.Popen([sys.executable, "-m", "tamserve", "worker", "--device", "cpu",
                                        "--listen", f"127.0.0.1:{port}", "--token-file", str(token)],
                                       stdout=logs[-1].open("w"), stderr=subprocess.STDOUT))
         addresses.append(f"127.0.0.1:{port}")

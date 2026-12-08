@@ -45,6 +45,23 @@ class Mask(NamedTuple):
         values[0 if self.first else 1::2] = True
         return np.repeat(values, np.diff(bounds)).reshape(h, w)
 
+    def coco(self) -> dict:
+        """The mask as COCO writes one, {"size": [height, width], "counts": "..."}: what
+        pycocotools and labelling tools read."""
+        flat = self.array().T.reshape(-1)  # COCO counts runs down the columns, starting with a run off the object
+        ends = np.flatnonzero(flat[1:] != flat[:-1]) + 1
+        runs = np.diff(np.concatenate(([0], ends, [flat.size]))).tolist()
+        runs, text = ([0] if flat.size and flat[0] else []) + runs, bytearray()
+        for i, x in enumerate(runs):  # as pycocotools' rleToString: each run in 5-bit pieces, later ones as differences
+            x -= runs[i - 2] if i > 2 else 0
+            while True:
+                piece, x = x & 0x1f, x >> 5
+                more = x != -1 if piece & 0x10 else x != 0
+                text.append((piece | 0x20 if more else piece) + 48)
+                if not more:
+                    break
+        return {"size": list(self.shape), "counts": text.decode("ascii")}
+
 
 class Update(NamedTuple):
     """One frame of one camera: the masks of the objects tracked on it, by name. An

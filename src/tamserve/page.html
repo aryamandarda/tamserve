@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tamserve</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light dark;
+    --ground: light-dark(#f6f6f4, #141414); --card: light-dark(#fff, #1e1e1e); --line: light-dark(#e2e2de, #303030);
+    --ink: light-dark(#1a1a1a, #ededed); --quiet: light-dark(#6b6b66, #9a9a94); --accent: light-dark(#0072b2, #56b4e9);
+    --good: #009e73; --bad: #d55e00;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--ground); color: var(--ink); font: 15px/1.45 system-ui, sans-serif; }
+  header, main { max-width: 1280px; margin: 0 auto; padding: 0 20px; }
+  header { display: flex; align-items: baseline; gap: 16px; padding-top: 22px; padding-bottom: 14px; }
+  h1 { font-size: 18px; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
+  #workers, .quiet { color: var(--quiet); font-size: 13px; }
+  form { display: flex; flex-wrap: wrap; gap: 8px; }
+  input, button { font: inherit; color: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px; }
+  input { background: var(--card); flex: 1 1 160px; min-width: 0; }
+  input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button { background: var(--card); cursor: pointer; }
+  button.main { background: var(--accent); border-color: var(--accent); color: light-dark(#fff, #0b0b0b); font-weight: 600; }
+  #said { min-height: 20px; margin: 8px 0 14px; font-size: 13px; color: var(--bad); }
+  #cameras { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 16px; padding-bottom: 40px; }
+  article { background: var(--card); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .view { aspect-ratio: 16 / 9; background: #0b0b0b; display: grid; place-items: center; color: #8a8a8a; font-size: 13px; }
+  .view img { width: 100%; height: 100%; object-fit: contain; grid-area: 1 / 1; }
+  .view span { grid-area: 1 / 1; }
+  .about { padding: 12px 14px 14px; display: grid; gap: 8px; }
+  .top { display: flex; align-items: baseline; gap: 10px; }
+  .top b { font-weight: 650; }
+  .state::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px;
+                   background: var(--quiet); }
+  .state.tracking::before { background: var(--good); }
+  .state.reconnecting::before, .state.waiting::before, .state.ended::before { background: var(--bad); }
+  .top .quiet { margin-left: auto; font-variant-numeric: tabular-nums; }
+  .seen { font-variant-numeric: tabular-nums; min-height: 22px; }
+  #empty { color: var(--quiet); padding: 30px 0; }
+  code { font: 13px ui-monospace, monospace; }
+</style>
+<header><h1>tamserve</h1><span id="workers"></span></header>
+<main>
+  <form id="add">
+    <input name="name" placeholder="name, such as dock" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}" aria-label="camera name">
+    <input name="source" placeholder="address, such as rtsp://user:password@10.0.0.20/stream1" required style="flex-grow: 3" aria-label="camera address">
+    <input name="track" placeholder="what to find: person, forklift" aria-label="what to find">
+    <button class="main">Add camera</button>
+  </form>
+  <div id="said" role="status"></div>
+  <div id="cameras"></div>
+  <div id="empty" hidden>No cameras yet. Add one above, or from a program:
+    <code>curl -X PUT -H 'Content-Type: application/json' -d '{"source": "rtsp://...", "track": ["person"]}' <span id="here"></span>/api/cameras/dock</code>
+  </div>
+</main>
+<script>
+const $ = (tag, props = {}, ...children) => {
+  const el = Object.assign(document.createElement(tag), props)
+  el.append(...children)
+  return el
+}
+const said = document.getElementById("said"), grid = document.getElementById("cameras"), cards = new Map()
+const names = text => text.split(",").map(t => t.trim()).filter(Boolean)
+const at = name => "/api/cameras/" + encodeURIComponent(name)
+document.getElementById("here").textContent = location.origin
+
+async function ask(method, name, body) {
+  const answer = await fetch(at(name), {method, headers: body && {"Content-Type": "application/json"},
+                                        body: body && JSON.stringify(body)})
+  const told = await answer.json().catch(() => ({}))
+  said.textContent = answer.ok ? "" : told.error || answer.statusText
+  if (answer.ok) refresh()
+  return answer.ok
+}
+
+function card(name) {
+  const view = $("div", {className: "view"}, $("span", {textContent: "waiting for its first frame"}),
+                 $("img", {src: at(name) + "/live.mjpg", alt: "camera " + name}))
+  const state = $("span", {className: "state"}), speed = $("span", {className: "quiet"})
+  const seen = $("div", {className: "seen"}), source = $("div", {className: "quiet"})
+  const track = $("input", {ariaLabel: "what to find on " + name})
+  const change = $("form", {onsubmit: e => { e.preventDefault(); ask("PUT", name, {track: names(track.value)}) }},
+                   track, $("button", {textContent: "Find these"}),
+                   $("button", {type: "button", textContent: "Remove",
+                                onclick: () => confirm("Remove camera " + name + "?") && ask("DELETE", name)}))
+  const el = $("article", {}, view, $("div", {className: "about"},
+               $("div", {className: "top"}, $("b", {textContent: name}), state, speed), seen, source, change))
+  grid.append(el)
+  return {el, state, speed, seen, source, track}
+}
+
+async function refresh() {
+  const answer = await fetch("/api/cameras").catch(() => null)
+  if (!answer || !answer.ok) { said.textContent = "The server is not answering."; return }
+  const {cameras, workers} = await answer.json()
+  document.getElementById("workers").textContent = workers.map(
+    w => w.running ? `${w.worker} ${Math.min(100, Math.round(100 * w.busy))}% busy` : `${w.worker} down`).join(" · ")
+  document.getElementById("empty").hidden = Object.keys(cameras).length > 0
+  for (const [name, c] of cards) if (!(name in cameras)) { c.el.remove(); cards.delete(name) }
+  for (const [name, camera] of Object.entries(cameras)) {
+    if (!cards.has(name)) cards.set(name, card(name))
+    const c = cards.get(name), found = Object.entries(camera.in_view)
+    c.state.className = "state " + camera.state
+    c.state.textContent = camera.state
+    c.speed.textContent = camera.frames_per_s ? `${camera.frames_per_s} frames/s · ${Math.round(camera.delay_ms)} ms behind` : ""
+    c.seen.textContent = found.length ? found.map(([what, n]) => `${n} ${what}`).join(" · ")
+      : camera.track.length ? "nothing named is in view" : "tell it what to find"
+    c.source.textContent = camera.source
+    if (document.activeElement !== c.track) c.track.value = camera.track.join(", ")
+  }
+}
+
+document.getElementById("add").onsubmit = async e => {
+  e.preventDefault()
+  const form = new FormData(e.target)
+  if (await ask("PUT", form.get("name"), {source: form.get("source"), track: names(form.get("track"))})) e.target.reset()
+}
+refresh()
+setInterval(refresh, 1000)
+</script>
+</html>

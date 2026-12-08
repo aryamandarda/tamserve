@@ -73,8 +73,7 @@ class Cameras:
         self.counts: dict = {}    # name -> {what was named: how many are in view}
         self.pictures: dict = {}  # name -> (a number that grows with each picture, the JPEG)
         self.drawn = threading.Condition()
-        self.watching: collections.Counter = collections.Counter()  # name -> viewers of its pictures
-        self.everything = 0        # viewers of every camera's pictures
+        self.watching: collections.Counter = collections.Counter()  # name -> viewers of its pictures; None: of all
         self.drawing: set = set()  # the cameras whose worker has been asked for pictures
         self.listeners: dict = {}  # a listener's queue -> (whether it wants masks, the cameras it wants or None)
         self.streams = threading.BoundedSemaphore(_STREAMS)
@@ -151,20 +150,18 @@ class Cameras:
             if name is not None and name not in self.asked:
                 raise KeyError(name)
             self.watching[name] += 1
-            self.everything = self.watching[None]
             self._drawn_for([name] if name is not None else self.asked)
         try:
             yield
         finally:
             with self.lock:
                 self.watching[name] -= 1
-                self.everything = self.watching[None]
                 self._drawn_for([name] if name is not None else self.asked)
 
     def _drawn_for(self, names):
         """Asks for pictures of those of `names` that someone is watching, and stops the rest. Under the lock."""
         for name in list(names):
-            wanted = name in self.asked and bool(self.everything or self.watching[name])
+            wanted = name in self.asked and bool(self.watching[None] or self.watching[name])
             if wanted and name not in self.drawing:
                 with self.drawn:
                     self.pictures.pop(name, None)  # one drawn for an earlier viewer is not shown as now
@@ -190,7 +187,7 @@ class Cameras:
 
     @contextlib.contextmanager
     def listening(self, masks: bool, cameras=None):
-        """A queue of (kind, event) as they happen, of `cameras` or of all; the oldest are dropped if it is not read."""
+        """A queue of (kind, event) as they happen, of `cameras` or of all. The oldest are dropped if it is not read."""
         events: queue.Queue = queue.Queue(maxsize=_BEHIND)
         with self.lock:
             self.listeners[events] = (masks, cameras)

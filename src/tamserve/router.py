@@ -197,6 +197,7 @@ class _Cam:
     names: list = field(default_factory=list)    # what it is tracked by name for, in place of objects
     look_every: int = 3
     next_id: int = 1                             # the number its next named object gets, wherever it is tracked
+    pictures: tuple | None = None                # (seconds between its pictures, their width), if any are asked for
     worker: int | None = None
     state: str = "starting"
     since: float = field(default_factory=time.time)
@@ -350,6 +351,25 @@ class Router:
             cam.names, cam.look_every = names, look_every
             if cam.worker is not None:
                 self._workers[cam.worker].send("track", camera, names, look_every, cam.next_id)
+
+    def pictures(self, camera, every: float | None = 0.2, width: int | None = 640) -> None:
+        """Ask for pictures of a camera: its frames with what is tracked drawn on them,
+        to look at. Each comes as an update of its own with `picture` set, a JPEG as
+        bytes, and no masks.
+
+        every: seconds between pictures, at least. 0 is a picture of every frame
+            tracked; None stops them.
+        width: frames wider than this many pixels are made smaller; None keeps their size.
+        A live camera's pictures never hold its tracking up: one is passed over if the
+        last is still being drawn. A camera read with skip=False gets every one.
+        """
+        if every is not None and (every < 0 or (width is not None and width < 16)):
+            raise ValueError("pictures come every 0 or more seconds and are at least 16 pixels wide")
+        with self._lock:
+            cam = self._cams[self._known(camera)]
+            cam.pictures = None if every is None else (every, width)
+            if cam.worker is not None:
+                self._workers[cam.worker].send("pictures", camera, every, width)
 
     def stop(self, camera, obj=None) -> None:
         """Stop tracking `obj`; with no object, everything on the camera."""
@@ -568,6 +588,8 @@ class Router:
             w.send("add_camera", camera, cam.source, cam.skip, cam.retry_for, cam.names, cam.look_every, cam.next_id)
             for obj, prompt in cam.objects.items():
                 w.send("start", camera, obj, prompt.array() if isinstance(prompt, Mask) else prompt, None)
+            if cam.pictures:
+                w.send("pictures", camera, *cam.pictures)
         except Exception as e:  # that one is going too: it will be noticed, and this camera wait
             self._event(camera, "waiting", f"{why}; {w.device} could not take it either ({e})")
             return

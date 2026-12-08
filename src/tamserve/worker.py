@@ -22,9 +22,10 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from PIL import Image
 
+from tamserve import picture, wire
 from tamserve import tracker as by_name
-from tamserve import wire
 from tamserve.engine import Box, Clicks, Engine
 from tamserve.finder import Finder
 from tamserve.models import MODELS, build_video_predictor
@@ -32,7 +33,7 @@ from tamserve.wire import Mask, Update
 
 log = logging.getLogger("tamserve")
 
-_COMMANDS = ("add_camera", "remove_camera", "start", "stop", "track")
+_COMMANDS = ("add_camera", "remove_camera", "start", "stop", "track", "pictures")
 _ASIDE = "tamserve: catching up"  # the camera id an object is followed under while it catches up
 _SILENCE = 15.0  # seconds without a word from the router before a worker ends its session
 _FAILURES = 3    # failed steps in a row before a worker decides its GPU is broken and stops
@@ -266,6 +267,8 @@ class _Worker:
         self.tracker = tracker  # follows the cameras tracked by name, on the same engine; None if not started for it
         self.cameras: dict = {}  # camera -> _Camera
         self.waiting: dict = {}  # camera -> {object: (prompt, frame)}: starts on frames not reached yet
+        self.asked: dict = {}    # camera -> [seconds between its pictures, their width, when the last was taken]
+        self.drawing: queue.Queue = queue.Queue(maxsize=4)  # frames and masks for the thread that draws pictures
         self.fresh = threading.Event()
         self.over = threading.Event()  # the session is over
         self.sending = threading.Lock()  # the loop and the heartbeat both send
@@ -276,6 +279,7 @@ class _Worker:
         """Serves the router until it says close, goes quiet or goes away, then forgets
         everything. False if the GPU kept failing and this worker should stop."""
         threading.Thread(target=self._heartbeat, daemon=True).start()
+        threading.Thread(target=self._draw, daemon=True).start()
         try:
             self._serve(commands)
         except (EOFError, OSError, TimeoutError):
@@ -313,6 +317,7 @@ class _Worker:
             self.engine.drop(camera)
         self.cameras.clear()
         self.waiting.clear()
+        self.asked.clear()
 
     def _serve(self, commands):
         while not self.over.is_set():
@@ -350,6 +355,7 @@ class _Worker:
     def remove_camera(self, camera):
         self.cameras.pop(camera).stop()
         del self.waiting[camera]
+        self.asked.pop(camera, None)
         self._untrack(camera)
         self.engine.drop(camera)
 
@@ -369,6 +375,49 @@ class _Worker:
         self.tracker.prompts[camera], self.tracker.look_every[camera] = list(names), look_every
         known = self.tracker.cameras.setdefault(camera, by_name._Camera())
         known.next_id = max(known.next_id, next_id)
+
+    def pictures(self, camera, every, width):
+        """A picture of the camera at most every `every` seconds, `width` pixels wide at most. None: no more."""
+        if camera not in self.cameras:
+            raise KeyError(camera)
+        if every is None:
+            self.asked.pop(camera, None)
+        elif every < 0 or (width is not None and width < 16):
+            raise ValueError("pictures come every 0 or more seconds and are at least 16 pixels wide")
+        else:
+            self.asked[camera] = [every, width, -math.inf]
+
+    def _picture(self, camera, when, frame, masks, names):
+        """Hands a frame and its masks to the thread that draws, if the camera's next picture is due."""
+        asked = self.asked.get(camera)
+        if asked is None or time.monotonic() - asked[2] < asked[0]:
+            return
+        every, width, _ = asked
+        asked[2] = time.monotonic()
+        by = -(-frame.shape[1] // width) if width else 1  # every `by`-th pixel makes it narrow enough
+        job = (camera, when, frame, by, {obj: m[::by, ::by].cpu().numpy() for obj, m in masks.items()}, names)
+        while not self.over.is_set():
+            try:
+                return self.drawing.put(job, timeout=0 if self.cameras[camera].skip else 0.5)
+            except queue.Full:
+                if self.cameras[camera].skip:
+                    return  # a live camera does not wait for its pictures: this one is passed over
+
+    def _draw(self):
+        """The thread that draws: pictures cost the loop that tracks only the handing over."""
+        while not self.over.is_set():
+            try:
+                camera, (n, t), frame, by, masks, names = self.drawing.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                small = np.asarray(Image.fromarray(frame).reduce(by)) if by > 1 else frame
+                drawn = picture.jpeg(picture.draw(small, masks, names))
+                self._emit(("updates", [Update(camera, n, t, {}, picture=drawn)]))
+            except (OSError, EOFError):
+                return self.over.set()  # the router has gone
+            except Exception as e:
+                log.warning("no picture of camera %s: %s: %s", camera, type(e).__name__, e)
 
     def _named(self, camera):
         return self.tracker is not None and camera in self.tracker.prompts
@@ -451,7 +500,10 @@ class _Worker:
         return bool(frames)
 
     def _prompted(self, frames, seeds, when):
-        return [Update(c, *when[c], encode(m)) for c, m in self.engine.step(frames, seeds).items() if m]
+        out = self.engine.step(frames, seeds)
+        for c in frames:
+            self._picture(c, when[c], frames[c], out.get(c) or {}, None)
+        return [Update(c, *when[c], encode(m)) for c, m in out.items() if m]
 
     def _by_name(self, frames, when):
         """Every frame is reported, with nothing on it too: what was there has gone."""
@@ -459,6 +511,7 @@ class _Worker:
         for c, masks in self.tracker.step(frames).items():
             known = self.tracker.names(c)
             updates.append(Update(c, *when[c], encode(masks), names={obj: known[obj] for obj in masks}))
+            self._picture(c, when[c], frames[c], masks, known)
         return updates
 
     def _catch_up(self, camera, obj, prompt, first, last):

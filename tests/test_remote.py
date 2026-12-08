@@ -32,8 +32,9 @@ def test_messages_travel_as_plain_data():
     for prompt in (Box(1, 2, 3.5, 4), Clicks([(1, 2), (3, 4)], [1, 0])):
         wire.send(a, ("start", "door", 1, prompt, None))
         assert wire.recv(b) == ("start", "door", 1, prompt, None)
-    wire.send(a, ("updates", [Update("door", 7, 12.5, {1: mask}, names={1: "courier"})]))
-    assert wire.recv(b)[1][0].names == {1: "courier"}
+    wire.send(a, ("updates", [Update("door", 7, 12.5, {1: mask}, names={1: "courier"}, picture=b"\xff\xd8 a JPEG")]))
+    door = wire.recv(b)[1][0]
+    assert door.names == {1: "courier"} and door.picture == b"\xff\xd8 a JPEG"
     wire.send(a, ("start", "yard", 2, torch.eye(3, dtype=torch.bool), 5))
     got = wire.recv(b)
     assert np.array_equal(got[3], np.eye(3, dtype=bool)) and got[4] == 5

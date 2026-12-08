@@ -58,6 +58,7 @@ class Update(NamedTuple):
     ended: bool = False   # the camera's stream has ended and all of it has been tracked
     status: str | None = None  # a change in how the camera is doing; error then says why (see Router.results)
     names: dict | None = None  # on a camera tracked by name: object -> the name it was found for
+    picture: bytes | None = None  # the frame as a JPEG with what is tracked drawn on it (Router.pictures)
 
 
 _TYPES = {"Box": Box, "Clicks": Clicks, "Mask": Mask, "Update": Update}
@@ -65,7 +66,7 @@ _NAMES = {cls: name for name, cls in _TYPES.items()}
 
 
 def send(conn, message) -> None:
-    """Send `message`: plain values, lists, tuples, dicts, arrays and the types above."""
+    """Send `message`: plain values, bytes, lists, tuples, dicts, arrays and the types above."""
     blobs: list = []
     body = _to(message, blobs)
     conn.send_bytes(json.dumps({"n": len(blobs), "m": body}).encode())
@@ -105,6 +106,9 @@ def _to(x, blobs):
             raise TypeError(f"arrays of {x.dtype} cannot be sent to another machine")
         blobs.append(np.ascontiguousarray(x).tobytes())
         return {"T": "array", "i": len(blobs) - 1, "dtype": x.dtype.name, "shape": list(x.shape)}
+    if isinstance(x, bytes):
+        blobs.append(x)
+        return {"T": "bytes", "i": len(blobs) - 1}
     if isinstance(x, tuple):
         return {"T": _NAMES.get(type(x), "tuple"), "v": [_to(v, blobs) for v in x]}
     if isinstance(x, list):
@@ -128,6 +132,8 @@ def _from(x, blobs):
         if a.size != math.prod(shape):
             raise ValueError
         return a.reshape(shape).copy()
+    if kind == "bytes":
+        return blobs[x["i"]]
     values = [_from(v, blobs) for v in x["v"]]
     if kind == "dict":
         return {k: v for k, v in values}

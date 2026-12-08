@@ -1,4 +1,5 @@
 import functools
+import io
 import queue
 import threading
 import time
@@ -297,6 +298,7 @@ def test_a_camera_is_tracked_by_what_is_named_on_it(tmp_path):
     frames, seen, left = _frames(96, 128, 12, TWO), {"named": [], "prompted": []}, {"named", "prompted"}
     with Router(workers=DEVICES[:1], names={"finder": ColourFinder}) as router:
         router.add_camera("named", functools.partial(Discs, 12), skip=False, track=["red", "yellow"], look_every=5)
+        router.pictures("named", every=0, width=64)
         router.add_camera("prompted", functools.partial(Frames, folder), skip=False)
         router.start("prompted", "disc", seeds[1].numpy(), frame=0)
         for wrong in (lambda: router.start("named", 3, seeds[1].numpy()), lambda: router.stop("named", 1),
@@ -311,8 +313,10 @@ def test_a_camera_is_tracked_by_what_is_named_on_it(tmp_path):
                 break
         about = router.status()["cameras"]
         assert about["named"]["names"] == ["red", "yellow"] and about["prompted"]["names"] == []
-    named = [u for u in seen["named"] if u.frame is not None]
+    named = [u for u in seen["named"] if u.names is not None]
     assert [u.frame for u in named] == list(range(12))  # from its first frame on, none passed over
+    pictures = [u for u in seen["named"] if u.picture]
+    assert pictures and all(Image.open(io.BytesIO(u.picture)).size == (64, 48) and not u.masks for u in pictures)
     for u in named:
         assert u.names == {1: "red", 2: "yellow"}
         red, yellow = (torch.from_numpy(u.masks[k].array()) for k in (1, 2))
@@ -391,3 +395,47 @@ def test_a_lost_worker_hands_over_a_camera_tracked_by_name():
             if u.camera == "a" and u.names and min(u.names) > 2:
                 break  # found again on the other worker, under numbers not used before
         assert sorted(u.names.values()) == ["red", "yellow"]
+
+
+def test_a_cameras_pictures_show_what_is_tracked_on_it():
+    engine = Engine(build_video_predictor("cpu"))
+    ours, router = Pipe()
+    worker = worker_module._Worker(engine, ours, 2, worker_module.tracker_for(engine, {"finder": ColourFinder}))
+    feed = queue.Queue()
+    worker.add_camera("a", lambda: SimpleNamespace(read=feed.get), False, None, ["red"], 1, 1)
+    worker.pictures("a", 0, 64)  # of every frame, 64 pixels wide: half the frame's size
+    with pytest.raises(ValueError):
+        worker.pictures("a", 1, 4)
+    threading.Thread(target=worker.run, args=(ours,), daemon=True).start()
+    frames = _frames(96, 128, 4, TWO)
+
+    def answers(frame, pictures):
+        """The updates for one more frame: its masks, and its picture if one is due."""
+        feed.put(frame)
+        got = []
+        while sum(u.names is not None for u in got) < 1 or sum(u.picture is not None for u in got) < pictures:
+            assert router.poll(60), got
+            kind, *rest = router.recv()
+            got += rest[0] if kind == "updates" else []
+        return got
+
+    for k, frame in enumerate(frames[:3]):  # read with skip=False: a picture of every frame, none passed over
+        drawn = [u for u in answers(frame, 1) if u.picture]
+        assert len(drawn) == 1 and drawn[0].frame == k and not drawn[0].masks
+        seen = np.asarray(Image.open(io.BytesIO(drawn[0].picture)).convert("RGB")).astype(int)
+        assert seen.shape == (48, 64, 3)
+        y, x = (30 + k) // 2, (24 + 3 * k) // 2  # the red disc's middle, tinted with the colour of object 1
+        assert seen[y, x, 2] > 90 and np.abs(seen[40, 5] - frame[80, 10]).max() < 30  # the rest is the frame
+    router.send(("pictures", "a", None, None))
+    deadline = time.time() + 30
+    while "a" in worker.asked:
+        assert time.time() < deadline
+        time.sleep(0.01)
+    late = answers(frames[3], 0)
+    while router.poll(0.5):  # the worker's own signs of life keep coming; pictures must not
+        kind, *rest = router.recv()
+        late += rest[0] if kind == "updates" else []
+        if kind == "load":
+            break
+    assert not [u for u in late if u.picture]
+    router.send(("close",))
